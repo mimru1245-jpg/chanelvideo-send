@@ -1,0 +1,7 @@
+.env
+bot.log
+__pycache__/
+*.pyc
+settings.json
+saved_videos.json
+state.json
