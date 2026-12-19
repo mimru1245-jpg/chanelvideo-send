@@ -10,6 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote_plus, unquote
 
 import httpx
 from aiohttp import web
@@ -82,11 +83,37 @@ pending_cache: dict[str, dict[str, Any]] = {}
 # ---------------------------------------------------------------------------
 # MongoDB Helpers
 # ---------------------------------------------------------------------------
+def normalize_mongo_uri(raw_uri: str) -> str:
+    uri = raw_uri.strip().strip('"').strip("'").strip()
+    if uri.upper().startswith("MONGO_URI="):
+        uri = uri.split("=", 1)[1].strip().strip('"').strip("'").strip()
+
+    if not uri.startswith(("mongodb://", "mongodb+srv://")):
+        preview = uri[:20] if uri else "<empty>"
+        raise ValueError(
+            f"MONGO_URI must start with 'mongodb://' or 'mongodb+srv://'. Got prefix: {preview!r}"
+        )
+
+    scheme, rest = uri.split("://", 1)
+    if "@" not in rest:
+        return uri
+
+    userinfo, host_part = rest.rsplit("@", 1)
+    if ":" in userinfo:
+        user, pwd = userinfo.split(":", 1)
+        safe_user = quote_plus(unquote(user))
+        safe_pwd = quote_plus(unquote(pwd))
+        return f"{scheme}://{safe_user}:{safe_pwd}@{host_part}"
+
+    return f"{scheme}://{quote_plus(unquote(userinfo))}@{host_part}"
+
+
 async def init_mongo() -> None:
     global mongo_client, db
     if not MONGO_URI:
         raise ValueError("Missing MONGO_URI in environment/.env")
-    mongo_client = AsyncIOMotorClient(MONGO_URI, serverSelectionTimeoutMS=10000)
+    safe_uri = normalize_mongo_uri(MONGO_URI)
+    mongo_client = AsyncIOMotorClient(safe_uri, serverSelectionTimeoutMS=10000)
     await mongo_client.admin.command("ping")
     db = mongo_client[MONGO_DB_NAME]
     await db["videos"].create_index("id", unique=True)
@@ -595,7 +622,11 @@ async def cb_confirm(callback: CallbackQuery):
             size_mb = video_path.stat().st_size / (1024 * 1024)
             logger.info("Prepared video size: %.2f MB (trimmed=%s)", size_mb, was_trimmed)
             video_to_send: FSInputFile | str = FSInputFile(video_path)
-            trim_note = f" (last {int(TRIM_LAST_SECONDS)}s trimmed, {size_mb:.1f} MB)" if was_trimmed else f" (untrimmed, {size_mb:.1f} MB)"
+            trim_note = (
+                f" (last {int(TRIM_LAST_SECONDS)}s trimmed, {size_mb:.1f} MB)"
+                if was_trimmed
+                else f" (untrimmed, {size_mb:.1f} MB)"
+            )
         except Exception as e:
             logger.warning("Download failed for %s (%s); falling back to URL.", detail.get("id"), e)
             video_to_send = mp4_url
