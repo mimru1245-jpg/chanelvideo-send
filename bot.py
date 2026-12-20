@@ -10,8 +10,9 @@ import shutil
 import string
 import sys
 import tempfile
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 from urllib.parse import quote_plus, unquote
 
 import httpx
@@ -85,6 +86,11 @@ item_cache: dict[str, dict[str, Any]] = {}
 page_hint_cache: dict[str, int] = {}
 user_workflow: dict[int, dict[str, Any]] = {}
 busy_users: set[int] = set()
+
+# Background queue & stats
+job_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+queued_slugs: set[str] = set()
+queue_stats: dict[str, int] = {"done": 0, "failed": 0, "total": 0}
 
 
 # ---------------------------------------------------------------------------
@@ -193,7 +199,7 @@ async def save_video_record(record: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# General Helpers
+# General Helpers & Progress Bar
 # ---------------------------------------------------------------------------
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
@@ -201,6 +207,21 @@ def is_admin(user_id: int) -> bool:
 
 def esc(value: Any) -> str:
     return html.escape(str(value if value is not None else ""))
+
+
+def make_bar(percent: int, width: int = 10) -> str:
+    percent = max(0, min(100, int(percent)))
+    filled = round(width * percent / 100)
+    return "█" * filled + "░" * (width - filled)
+
+
+def format_queue_header() -> str:
+    pending = len(queued_slugs)
+    return (
+        f"Queue: <b>{queue_stats['done']} done</b> • "
+        f"<b>{pending} pending</b> • "
+        f"<b>{queue_stats['failed']} failed</b>"
+    )
 
 
 def vid_token(video_id: str) -> str:
@@ -339,7 +360,7 @@ async def step_from_video_id(
 
 
 # ---------------------------------------------------------------------------
-# Media Download & Trim (Last 4 Seconds, with fallback)
+# Media Download (with progress callback) & Trim
 # ---------------------------------------------------------------------------
 async def run_subprocess(*cmd: str) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
@@ -368,29 +389,44 @@ async def get_video_duration(file_path: Path) -> float:
     return float(out.strip())
 
 
-async def download_file(url: str, dest: Path, timeout: float = 300.0) -> None:
+async def download_file(
+    url: str,
+    dest: Path,
+    timeout: float = 300.0,
+    progress_cb: Callable[[int, int], Awaitable[None]] | None = None,
+) -> None:
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
         async with client.stream("GET", url) as resp:
             resp.raise_for_status()
+            total = int(resp.headers.get("content-length") or 0)
+            downloaded = 0
             with dest.open("wb") as f:
                 async for chunk in resp.aiter_bytes(chunk_size=1024 * 256):
                     f.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb:
+                        await progress_cb(downloaded, total)
 
 
 async def download_and_trim(
     url: str,
     tmp_dir: Path,
     trim_seconds: float = TRIM_LAST_SECONDS,
+    dl_progress: Callable[[int, int], Awaitable[None]] | None = None,
+    stage_cb: Callable[[int, str], Awaitable[None]] | None = None,
 ) -> tuple[Path, bool]:
     input_path = tmp_dir / "input.mp4"
     output_path = tmp_dir / "trimmed.mp4"
 
     logger.info("Downloading video: %s", url)
-    await download_file(url, input_path)
+    await download_file(url, input_path, progress_cb=dl_progress)
 
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         logger.warning("ffmpeg/ffprobe not found; sending untrimmed video.")
         return input_path, False
+
+    if stage_cb:
+        await stage_cb(70, "Trimming last 4s...")
 
     try:
         duration = await get_video_duration(input_path)
@@ -413,6 +449,8 @@ async def download_and_trim(
             return output_path, True
 
         logger.warning("Stream copy failed (%s); re-encoding.", err.strip()[:200])
+        if stage_cb:
+            await stage_cb(75, "Re-encoding trimmed video...")
         code, _, err = await run_subprocess(
             "ffmpeg", "-y",
             "-i", str(input_path),
@@ -469,22 +507,27 @@ async def show_item_preview(
     if page is not None:
         await update_state(video_id=vid, page_hint=page)
 
-    already_sent = "\n⚠️ <b>Already in videosdb</b>" if await is_slug_saved(vid) else ""
+    status_badge = ""
+    if vid in queued_slugs:
+        status_badge = "\n⏳ <b>Currently in queue</b>"
+    elif await is_slug_saved(vid):
+        status_badge = "\n⚠️ <b>Already in videosdb</b>"
+
     pos_line = (
         f"\nPage {page}/{max_page} • Position {idx + 1}/{total}"
         if page is not None and idx is not None and total is not None and max_page is not None
         else ""
     )
     caption = (
-        f"<b>{esc(item.get('title', 'Untitled'))}</b>{already_sent}\n"
+        f"<b>{esc(item.get('title', 'Untitled'))}</b>{status_badge}\n"
         f"Slug: <code>{esc(vid)}</code>\n"
-        f"Duration: {esc(item.get('duration', 'N/A'))}{pos_line}"
+        f"Duration: {esc(item.get('duration', 'N/A'))}{pos_line}\n"
+        f"{format_queue_header()}"
     )
     keyboard = build_nav_keyboard(vid, include_nav=include_nav)
     preview_url = item.get("preview_mp4", "")
     thumb_url = item.get("thumbnail", "")
 
-    # Try preview_mp4 in the SAME message first
     if preview_url:
         try:
             if edit:
@@ -505,7 +548,6 @@ async def show_item_preview(
         except TelegramAPIError as e:
             logger.warning("preview_mp4 URL failed for %s (%s); trying thumbnail.", vid, e)
 
-    # Fallback: show thumbnail photo in the same message (or locally uploaded)
     tmp_dir = Path(tempfile.mkdtemp(prefix="tg_prev_"))
     try:
         if thumb_url:
@@ -550,10 +592,21 @@ async def cmd_start(message: Message):
         "/page &lt;number&gt; — Open a page preview\n"
         "/resume — Continue from last saved slug\n"
         "/slug &lt;slug_id&gt; — Fetch a video directly by slug\n"
+        "/queue — Show background queue progress\n"
         "<i>Or just send a slug ID directly as a message.</i>\n\n"
+        f"{format_queue_header()}\n"
         f"Last slug: <code>{esc(state.get('last_video_id') or 'None')}</code>\n"
-        f"Page hint: {state.get('last_page_hint', 1)}\n"
         f"Bot API: <code>{esc(api_label)}</code>"
+    )
+
+
+@router.message(Command("queue"))
+async def cmd_queue(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    active = "\n".join(f"• <code>{esc(s)}</code>" for s in sorted(queued_slugs)) or "None"
+    await message.answer(
+        f"<b>Background Queue</b>\n{format_queue_header()}\n\n<b>Pending / Active:</b>\n{active}"
     )
 
 
@@ -692,17 +745,20 @@ async def cb_approve(callback: CallbackQuery):
         await callback.answer("Already processing, please wait...")
         return
 
+    tok = callback.data.split(":", 1)[1]
+    vid = token_to_id.get(tok)
+    if vid in queued_slugs:
+        await callback.answer("Already in upload queue!", show_alert=True)
+        return
+
     busy_users.add(uid)
     try:
         await callback.answer("Send custom thumbnail next...")
-        tok = callback.data.split(":", 1)[1]
-        vid = token_to_id.get(tok)
         item = item_cache.get(vid) if vid else None
         if not item:
             await callback.message.answer("Item expired. Use /resume or /page.")
             return
 
-        # Fetch original thumbnail & show it to admin, asking for required custom thumbnail
         thumb_url = item.get("thumbnail", "")
         prompt_text = (
             f"<b>Original Thumbnail</b>\n"
@@ -760,14 +816,9 @@ async def cb_wf_cancel(callback: CallbackQuery, bot: Bot):
     wf = user_workflow.pop(uid, None)
     if wf:
         await delete_messages_safe(bot, wf["chat_id"], wf["cleanup_msg_ids"])
-        # Preview message is still sitting right there with Previous / Next / Approve buttons
         return
-    await safe_edit_caption(callback.message, "❌ Cancelled.") if callback.message.caption else None
-
-
-async def safe_edit_caption(message: Message, caption: str) -> None:
     try:
-        await message.edit_caption(caption=caption)
+        await callback.message.edit_caption(caption="❌ Cancelled.")
     except TelegramAPIError:
         pass
 
@@ -785,7 +836,6 @@ async def handle_photo_input(message: Message, bot: Bot):
         return
 
     wf["custom_thumb_file_id"] = message.photo[-1].file_id
-    # Delete the prompt and user's uploaded custom thumbnail to keep chat clean
     await delete_messages_safe(bot, wf["chat_id"], wf["cleanup_msg_ids"] + [message.message_id])
 
     title_prompt = await message.answer(
@@ -814,36 +864,86 @@ async def handle_text_input(message: Message, bot: Bot):
             return
 
         if wf.get("stage") == "awaiting_custom_title":
-            if uid in busy_users:
-                return
-            busy_users.add(uid)
             wf["title_custom"] = text
             user_workflow.pop(uid, None)
-            await delete_messages_safe(bot, wf["chat_id"], wf["cleanup_msg_ids"] + [message.message_id])
-            try:
-                await finalize_and_post(message, bot, wf)
-            finally:
-                busy_users.discard(uid)
+            chat_id = wf["chat_id"]
+            home_id = wf["home_id"]
+            page_hint = wf["page_hint"]
+
+            # Clean chat immediately (prompts + title + old preview)
+            await delete_messages_safe(
+                bot,
+                chat_id,
+                wf["cleanup_msg_ids"] + [message.message_id, wf["preview_msg_id"]],
+            )
+
+            # Enqueue job in background
+            queued_slugs.add(home_id)
+            queue_stats["total"] += 1
+            pos_num = job_queue.qsize() + 1
+
+            status_msg = await bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    f"📥 <b>Queued (#{pos_num}):</b> {esc(text)}\n"
+                    f"<code>[{make_bar(0)}] 0%</code> — Waiting in queue...\n"
+                    f"{format_queue_header()}"
+                ),
+            )
+            wf["status_msg_id"] = status_msg.message_id
+            await job_queue.put(wf)
+
+            # Remember position & immediately advance to NEXT preview so user doesn't wait
+            if page_hint is not None:
+                await update_state(video_id=home_id, page_hint=page_hint)
+                stepped = await step_from_video_id(home_id, direction="next", page_hint=page_hint)
+                if stepped:
+                    page, idx, videos, max_page = stepped
+                    await show_item_preview(
+                        message, videos[idx], page, idx, len(videos), max_page, edit=False
+                    )
+                    return
+
+            await bot.send_message(
+                chat_id=chat_id,
+                text="Queued in background! Use /page, /resume, or send another slug.",
+            )
             return
 
-    # Not in workflow: treat plain text as a direct slug lookup
     await handle_direct_slug(message, text)
 
 
 # ---------------------------------------------------------------------------
-# Final Step: Download, Trim, Post to Channel (with original thumb), Save DB
+# Background Queue Worker with Live Progress Bar
 # ---------------------------------------------------------------------------
-async def finalize_and_post(message: Message, bot: Bot, wf: dict[str, Any]) -> None:
+async def process_job(bot: Bot, wf: dict[str, Any]) -> None:
     item = wf["item"]
     home_id = wf["home_id"]
-    page_hint = wf["page_hint"]
     chat_id = wf["chat_id"]
+    status_msg_id = wf["status_msg_id"]
     custom_thumb_file_id = wf["custom_thumb_file_id"]
     title_custom = wf["title_custom"]
 
-    status_msg = await message.answer("⏳ Fetching full video, trimming, and posting to channel...")
+    last_edit_time = 0.0
 
-    # 1. Fetch full video details
+    async def set_progress(percent: int, step_text: str, force: bool = False) -> None:
+        nonlocal last_edit_time
+        now = time.monotonic()
+        if not force and (now - last_edit_time) < 1.5:
+            return
+        last_edit_time = now
+        text = (
+            f"⚙️ <b>{esc(title_custom)}</b>\n"
+            f"<code>[{make_bar(percent)}] {percent:3d}%</code> — {esc(step_text)}\n"
+            f"{format_queue_header()}"
+        )
+        try:
+            await bot.edit_message_text(chat_id=chat_id, message_id=status_msg_id, text=text)
+        except TelegramAPIError:
+            pass
+
+    await set_progress(5, "Fetching video API...", force=True)
+
     detail: dict[str, Any] | None = None
     attempts: list[str] = []
     for cid in candidate_ids(item):
@@ -859,11 +959,7 @@ async def finalize_and_post(message: Message, bot: Bot, wf: dict[str, Any]) -> N
             attempts.append(f"{cid} -> {type(e).__name__}")
 
     if not detail or not detail.get("mp4"):
-        await status_msg.edit_text(
-            "<b>Failed to fetch full video details.</b>\n"
-            f"Attempts:\n<code>{esc(chr(10).join(attempts) or 'no mp4')}</code>"
-        )
-        return
+        raise RuntimeError(f"Video API lookup failed: {', '.join(attempts) or 'no mp4'}")
 
     mp4_url = detail["mp4"]
     orig_thumb_url = detail.get("thumbnail") or item.get("thumbnail", "")
@@ -873,7 +969,6 @@ async def finalize_and_post(message: Message, bot: Bot, wf: dict[str, Any]) -> N
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="tg_pub_"))
     try:
-        # 2. Download original thumbnail locally
         orig_thumb_path: Path | None = None
         if orig_thumb_url:
             try:
@@ -883,19 +978,35 @@ async def finalize_and_post(message: Message, bot: Bot, wf: dict[str, Any]) -> N
             except Exception as e:
                 logger.warning("Original thumbnail download failed for %s: %s", slug, e)
 
-        # 3. Download & trim full video (falls back to untrimmed)
+        async def dl_progress(downloaded: int, total: int) -> None:
+            if total > 0:
+                pct = 15 + int(50 * (downloaded / total))
+                await set_progress(
+                    pct,
+                    f"Downloading {downloaded / (1024 * 1024):.1f}/{total / (1024 * 1024):.1f} MB",
+                )
+            else:
+                await set_progress(35, f"Downloading {downloaded / (1024 * 1024):.1f} MB")
+
         try:
-            video_path, was_trimmed = await download_and_trim(mp4_url, tmp_dir, TRIM_LAST_SECONDS)
+            video_path, was_trimmed = await download_and_trim(
+                mp4_url,
+                tmp_dir,
+                TRIM_LAST_SECONDS,
+                dl_progress=dl_progress,
+                stage_cb=lambda pct, txt: set_progress(pct, txt, force=True),
+            )
+            video_input: FSInputFile | str = FSInputFile(video_path)
             size_mb = video_path.stat().st_size / (1024 * 1024)
             logger.info("Final video ready: %.2f MB (trimmed=%s)", size_mb, was_trimmed)
-            video_input: FSInputFile | str = FSInputFile(video_path)
         except Exception as e:
             logger.warning("Video download failed (%s); falling back to URL.", e)
             video_input = mp4_url
 
         if not DB_CHANNEL_ID:
-            await status_msg.edit_text("No DB_CHANNEL_ID configured in environment/.env.")
-            return
+            raise RuntimeError("No DB_CHANNEL_ID configured in environment/.env")
+
+        await set_progress(82, "Uploading thumbnails to channel...", force=True)
 
         unique_id = await generate_unique_id(7)
         seq_id = await next_seq_id()
@@ -906,44 +1017,34 @@ async def finalize_and_post(message: Message, bot: Bot, wf: dict[str, Any]) -> N
             f"Duration: {esc(duration)}"
         )
 
-        # 4. Post original thumbnail, custom thumbnail, and video (with original thumbnail attached)
-        try:
-            sent_main_thumb_id = None
-            if orig_thumb_path:
-                sent_main_thumb = await bot.send_photo(
-                    chat_id=DB_CHANNEL_ID,
-                    photo=FSInputFile(orig_thumb_path),
-                    caption=f"MAIN THUMB | {unique_id}",
-                )
-                sent_main_thumb_id = sent_main_thumb.message_id
-
-            sent_custom_thumb = await bot.send_photo(
+        sent_main_thumb_id = None
+        if orig_thumb_path:
+            sent_main_thumb = await bot.send_photo(
                 chat_id=DB_CHANNEL_ID,
-                photo=custom_thumb_file_id,
-                caption=f"CUSTOM THUMB | {unique_id}",
+                photo=FSInputFile(orig_thumb_path),
+                caption=f"MAIN THUMB | {unique_id}",
             )
+            sent_main_thumb_id = sent_main_thumb.message_id
 
-            video_kwargs: dict[str, Any] = {
-                "chat_id": DB_CHANNEL_ID,
-                "video": video_input,
-                "caption": channel_caption,
-                "supports_streaming": True,
-            }
-            if orig_thumb_path:
-                video_kwargs["thumbnail"] = FSInputFile(orig_thumb_path)
+        sent_custom_thumb = await bot.send_photo(
+            chat_id=DB_CHANNEL_ID,
+            photo=custom_thumb_file_id,
+            caption=f"CUSTOM THUMB | {unique_id}",
+        )
 
-            sent_video = await bot.send_video(**video_kwargs)
-        except TelegramForbiddenError:
-            await status_msg.edit_text(
-                f"Bot cannot post to channel <code>{DB_CHANNEL_ID}</code>. Add it as an admin with post permission."
-            )
-            return
-        except TelegramAPIError as e:
-            logger.exception("Channel upload failed for %s", slug)
-            await status_msg.edit_text(f"Channel upload failed:\n<code>{esc(e)}</code>")
-            return
+        await set_progress(90, "Uploading video to channel...", force=True)
 
-        # 5. Save complete record to MongoDB `videosdb`
+        video_kwargs: dict[str, Any] = {
+            "chat_id": DB_CHANNEL_ID,
+            "video": video_input,
+            "caption": channel_caption,
+            "supports_streaming": True,
+        }
+        if orig_thumb_path:
+            video_kwargs["thumbnail"] = FSInputFile(orig_thumb_path)
+
+        sent_video = await bot.send_video(**video_kwargs)
+
         await save_video_record(
             {
                 "id": seq_id,
@@ -958,28 +1059,61 @@ async def finalize_and_post(message: Message, bot: Bot, wf: dict[str, Any]) -> N
                 "title_custom": title_custom,
             }
         )
-        await update_state(video_id=home_id, page_hint=page_hint)
 
-        # 6. Clean chat (delete old preview & processing message) and send next preview
-        await delete_messages_safe(bot, chat_id, [wf["preview_msg_id"], status_msg.message_id])
-
-        await bot.send_message(
-            chat_id=chat_id,
-            text=f"✅ Saved <b>#{seq_id}</b> (<code>{unique_id}</code>) — {esc(title_custom)}",
-        )
-
-        if page_hint is not None:
-            stepped = await step_from_video_id(home_id, direction="next", page_hint=page_hint)
-            if stepped:
-                page, idx, videos, max_page = stepped
-                await show_item_preview(
-                    message, videos[idx], page, idx, len(videos), max_page, edit=False
-                )
-                return
-
-        await bot.send_message(chat_id=chat_id, text="Use /page, /resume, or send a slug ID for the next video.")
+        queue_stats["done"] += 1
+        queued_slugs.discard(home_id)
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=status_msg_id,
+                text=(
+                    f"✅ <b>Saved #{seq_id}</b> (<code>{unique_id}</code>) — {esc(title_custom)}\n"
+                    f"<code>[{make_bar(100)}] 100%</code> — Done!\n"
+                    f"{format_queue_header()}"
+                ),
+            )
+        except TelegramAPIError:
+            pass
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+async def queue_worker(bot: Bot) -> None:
+    logger.info("Background queue worker started.")
+    while True:
+        wf = await job_queue.get()
+        home_id = wf.get("home_id", "unknown")
+        try:
+            await process_job(bot, wf)
+        except TelegramForbiddenError:
+            queue_stats["failed"] += 1
+            queued_slugs.discard(home_id)
+            try:
+                await bot.edit_message_text(
+                    chat_id=wf["chat_id"],
+                    message_id=wf["status_msg_id"],
+                    text=f"❌ Failed ({esc(home_id)}): Bot lacks permission in channel <code>{DB_CHANNEL_ID}</code>.",
+                )
+            except TelegramAPIError:
+                pass
+        except Exception as e:
+            logger.exception("Queue job failed for %s", home_id)
+            queue_stats["failed"] += 1
+            queued_slugs.discard(home_id)
+            try:
+                await bot.edit_message_text(
+                    chat_id=wf["chat_id"],
+                    message_id=wf["status_msg_id"],
+                    text=(
+                        f"❌ <b>Failed:</b> {esc(wf.get('title_custom') or home_id)}\n"
+                        f"<code>{esc(e)}</code>\n"
+                        f"{format_queue_header()}"
+                    ),
+                )
+            except TelegramAPIError:
+                pass
+        finally:
+            job_queue.task_done()
 
 
 @router.error()
@@ -1013,6 +1147,11 @@ async def handle_health(_request: web.Request) -> web.Response:
             "mongo": mongo_status,
             "collection": VIDEOS_COLLECTION,
             "bot_api": bot_api_mode,
+            "queue": {
+                "done": queue_stats["done"],
+                "failed": queue_stats["failed"],
+                "pending": len(queued_slugs),
+            },
         },
         status=status_code,
     )
@@ -1096,6 +1235,8 @@ async def main():
     bot = await create_bot_with_fallback()
     dp = Dispatcher()
     dp.include_router(router)
+    worker_task = asyncio.create_task(queue_worker(bot))
+
     logger.info(
         "Bot starting (api=%s, admins=%s, channel=%s)...",
         bot_api_mode,
@@ -1106,6 +1247,11 @@ async def main():
     try:
         await dp.start_polling(bot)
     finally:
+        worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
         await bot.session.close()
         await http_runner.cleanup()
         if mongo_client is not None:
