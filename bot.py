@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import shutil
+import string
 import sys
 import tempfile
 from pathlib import Path
@@ -29,10 +30,12 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
+    InputMediaVideo,
     Message,
 )
 from dotenv import load_dotenv
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
+from pymongo import ReturnDocument
 
 # ---------------------------------------------------------------------------
 # Environment & Logging
@@ -50,8 +53,9 @@ ADMIN_IDS = {
 
 MONGO_URI = os.getenv("MONGO_URI", "").strip()
 MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "mo8022_bachelor2").strip()
+VIDEOS_COLLECTION = "videosdb"
 
-# Primary Local Bot API Server (falls back to official Telegram Cloud API if unavailable)
+# Primary Local Bot API Server (falls back to official Telegram Cloud API)
 BOT_API_URL = os.getenv("BOT_API_URL", "").strip().rstrip("/")
 BOT_API_IS_LOCAL = os.getenv("BOT_API_IS_LOCAL", "false").lower() == "true"
 BOT_API_TIMEOUT = int(os.getenv("BOT_API_TIMEOUT", "600"))
@@ -70,20 +74,17 @@ logger = logging.getLogger("video_approval_bot")
 
 router = Router()
 
-# MongoDB handles (initialized in main)
+# Runtime handles
 mongo_client: AsyncIOMotorClient | None = None
 db: AsyncIOMotorDatabase | None = None
 bot_api_mode: str = "cloud"
 
-# In-memory caches
+# In-memory caches & workflow state
 token_to_id: dict[str, str] = {}
 item_cache: dict[str, dict[str, Any]] = {}
 page_hint_cache: dict[str, int] = {}
-pending_cache: dict[str, dict[str, Any]] = {}
-
-# Anti-double-click locks
+user_workflow: dict[int, dict[str, Any]] = {}
 busy_users: set[int] = set()
-busy_approves: set[str] = set()
 
 
 # ---------------------------------------------------------------------------
@@ -125,10 +126,7 @@ def normalize_mongo_uri(raw_uri: str) -> str:
     userinfo, host_part = rest.rsplit("@", 1)
     if ":" in userinfo:
         user, pwd = userinfo.split(":", 1)
-        safe_user = quote_plus(unquote(user))
-        safe_pwd = quote_plus(unquote(pwd))
-        return f"{scheme}://{safe_user}:{safe_pwd}@{host_part}"
-
+        return f"{scheme}://{quote_plus(unquote(user))}:{quote_plus(unquote(pwd))}@{host_part}"
     return f"{scheme}://{quote_plus(unquote(userinfo))}@{host_part}"
 
 
@@ -140,8 +138,29 @@ async def init_mongo() -> None:
     mongo_client = AsyncIOMotorClient(safe_uri, serverSelectionTimeoutMS=10000)
     await mongo_client.admin.command("ping")
     db = mongo_client[MONGO_DB_NAME]
-    await db["videos"].create_index("id", unique=True)
-    logger.info("Connected to MongoDB database: %s", MONGO_DB_NAME)
+    await db[VIDEOS_COLLECTION].create_index("id", unique=True)
+    await db[VIDEOS_COLLECTION].create_index("unique_id", unique=True)
+    await db[VIDEOS_COLLECTION].create_index("slug", unique=True)
+    logger.info("Connected to MongoDB database: %s (collection=%s)", MONGO_DB_NAME, VIDEOS_COLLECTION)
+
+
+async def next_seq_id() -> int:
+    doc = await db["counters"].find_one_and_update(
+        {"_id": "videosdb_seq"},
+        {"$inc": {"seq": 1}},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    return int(doc["seq"])
+
+
+async def generate_unique_id(length: int = 7) -> str:
+    for _ in range(20):
+        code = "".join(secrets.choice(string.ascii_lowercase) for _ in range(length))
+        exists = await db[VIDEOS_COLLECTION].find_one({"unique_id": code}, {"_id": 1})
+        if not exists:
+            return code
+    return secrets.token_hex(4)
 
 
 async def get_state() -> dict[str, Any]:
@@ -161,24 +180,16 @@ async def update_state(video_id: str | None = None, page_hint: int | None = None
     if page_hint is not None:
         updates["last_page_hint"] = max(1, int(page_hint))
     if updates:
-        await db["state"].update_one(
-            {"_id": "bot_state"},
-            {"$set": updates},
-            upsert=True,
-        )
+        await db["state"].update_one({"_id": "bot_state"}, {"$set": updates}, upsert=True)
 
 
-async def is_video_saved(video_id: str) -> bool:
-    doc = await db["videos"].find_one({"id": str(video_id)}, {"_id": 1})
+async def is_slug_saved(slug: str) -> bool:
+    doc = await db[VIDEOS_COLLECTION].find_one({"slug": str(slug)}, {"_id": 1})
     return doc is not None
 
 
 async def save_video_record(record: dict[str, Any]) -> None:
-    await db["videos"].update_one(
-        {"id": record["id"]},
-        {"$set": record},
-        upsert=True,
-    )
+    await db[VIDEOS_COLLECTION].insert_one(record)
 
 
 # ---------------------------------------------------------------------------
@@ -211,8 +222,8 @@ def candidate_ids(item: dict[str, Any]) -> list[str]:
             if s and s not in candidates:
                 candidates.append(s)
 
-    add(item.get("slug"))
     add(item.get("id"))
+    add(item.get("slug"))
     for key in ("url", "link", "href"):
         val = item.get(key)
         if isinstance(val, str) and val.strip():
@@ -223,6 +234,16 @@ def candidate_ids(item: dict[str, Any]) -> list[str]:
         slug = re.sub(r"[\s_-]+", "-", slug)
         add(slug)
     return candidates
+
+
+async def delete_messages_safe(bot: Bot, chat_id: int, msg_ids: list[int]) -> None:
+    for mid in msg_ids:
+        if not mid:
+            continue
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=mid)
+        except TelegramAPIError:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -318,7 +339,7 @@ async def step_from_video_id(
 
 
 # ---------------------------------------------------------------------------
-# Media Download & Trim (with fallback)
+# Media Download & Trim (Last 4 Seconds, with fallback)
 # ---------------------------------------------------------------------------
 async def run_subprocess(*cmd: str) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
@@ -412,92 +433,110 @@ async def download_and_trim(
 
 
 # ---------------------------------------------------------------------------
-# Telegram UI Helpers
+# Preview UI (Single Message with preview_mp4)
 # ---------------------------------------------------------------------------
-async def safe_edit_caption(
-    message: Message,
-    caption: str,
-    reply_markup: InlineKeyboardMarkup | None = None,
-) -> None:
-    try:
-        await message.edit_caption(caption=caption, reply_markup=reply_markup)
-    except TelegramBadRequest as e:
-        if "message is not modified" in str(e).lower():
-            return
-        await message.answer(caption, reply_markup=reply_markup)
-
-
-def build_nav_keyboard(video_id: str) -> InlineKeyboardMarkup:
+def build_nav_keyboard(video_id: str, include_nav: bool = True) -> InlineKeyboardMarkup:
     tok = vid_token(video_id)
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+    rows: list[list[InlineKeyboardButton]] = []
+    if include_nav:
+        rows.append(
             [
                 InlineKeyboardButton(text="⬅️ Previous", callback_data=f"nav:prev:{tok}"),
                 InlineKeyboardButton(text="Next ➡️", callback_data=f"nav:next:{tok}"),
-            ],
-            [
-                InlineKeyboardButton(text="✅ Confirm", callback_data=f"confirm:{tok}"),
-            ],
-        ]
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="✅ Approve", callback_data=f"approve:{tok}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_cancel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="❌ Cancel", callback_data="wf_cancel")]]
     )
 
 
 async def show_item_preview(
-    message: Message,
+    target_msg: Message,
     item: dict[str, Any],
-    page: int,
-    idx: int,
-    total: int,
-    max_page: int,
+    page: int | None = None,
+    idx: int | None = None,
+    total: int | None = None,
+    max_page: int | None = None,
     edit: bool = False,
-) -> None:
+    include_nav: bool = True,
+) -> Message:
     vid = item_key(item)
-    await update_state(video_id=vid, page_hint=page)
+    if page is not None:
+        await update_state(video_id=vid, page_hint=page)
 
-    already_sent = "\n⚠️ <b>Already saved in MongoDB</b>" if await is_video_saved(vid) else ""
+    already_sent = "\n⚠️ <b>Already in videosdb</b>" if await is_slug_saved(vid) else ""
+    pos_line = (
+        f"\nPage {page}/{max_page} • Position {idx + 1}/{total}"
+        if page is not None and idx is not None and total is not None and max_page is not None
+        else ""
+    )
     caption = (
         f"<b>{esc(item.get('title', 'Untitled'))}</b>{already_sent}\n"
-        f"ID: <code>{esc(vid)}</code>\n"
-        f"Duration: {esc(item.get('duration', 'N/A'))}\n"
-        f"Page {page}/{max_page} • Position {idx + 1}/{total}"
+        f"Slug: <code>{esc(vid)}</code>\n"
+        f"Duration: {esc(item.get('duration', 'N/A'))}{pos_line}"
     )
-    keyboard = build_nav_keyboard(vid)
+    keyboard = build_nav_keyboard(vid, include_nav=include_nav)
+    preview_url = item.get("preview_mp4", "")
     thumb_url = item.get("thumbnail", "")
 
-    try:
-        if edit:
-            media = InputMediaPhoto(media=thumb_url, caption=caption, parse_mode=ParseMode.HTML)
-            await message.edit_media(media=media, reply_markup=keyboard)
-        else:
-            await message.answer_photo(photo=thumb_url, caption=caption, reply_markup=keyboard)
-    except TelegramBadRequest as e:
-        if "message is not modified" in str(e).lower():
-            return
-        tmp_dir = Path(tempfile.mkdtemp(prefix="tg_prev_"))
+    # Try preview_mp4 in the SAME message first
+    if preview_url:
         try:
-            thumb_path = tmp_dir / "thumb.jpg"
-            await download_file(thumb_url, thumb_path, timeout=20.0)
             if edit:
-                media = InputMediaPhoto(
-                    media=FSInputFile(thumb_path), caption=caption, parse_mode=ParseMode.HTML
+                media = InputMediaVideo(
+                    media=preview_url,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    supports_streaming=True,
                 )
-                await message.edit_media(media=media, reply_markup=keyboard)
-            else:
-                await message.answer_photo(
+                await target_msg.edit_media(media=media, reply_markup=keyboard)
+                return target_msg
+            return await target_msg.answer_video(
+                video=preview_url,
+                caption=caption,
+                reply_markup=keyboard,
+                supports_streaming=True,
+            )
+        except TelegramAPIError as e:
+            logger.warning("preview_mp4 URL failed for %s (%s); trying thumbnail.", vid, e)
+
+    # Fallback: show thumbnail photo in the same message (or locally uploaded)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="tg_prev_"))
+    try:
+        if thumb_url:
+            try:
+                if edit:
+                    media = InputMediaPhoto(media=thumb_url, caption=caption, parse_mode=ParseMode.HTML)
+                    await target_msg.edit_media(media=media, reply_markup=keyboard)
+                    return target_msg
+                return await target_msg.answer_photo(photo=thumb_url, caption=caption, reply_markup=keyboard)
+            except TelegramAPIError:
+                thumb_path = tmp_dir / "thumb.jpg"
+                await download_file(thumb_url, thumb_path, timeout=20.0)
+                if edit:
+                    media = InputMediaPhoto(
+                        media=FSInputFile(thumb_path), caption=caption, parse_mode=ParseMode.HTML
+                    )
+                    await target_msg.edit_media(media=media, reply_markup=keyboard)
+                    return target_msg
+                return await target_msg.answer_photo(
                     photo=FSInputFile(thumb_path), caption=caption, reply_markup=keyboard
                 )
-        except Exception as dl_err:
-            logger.warning("Local thumbnail fallback failed (%s).", dl_err)
-            await message.answer(
-                f"{caption}\n\n<i>(Thumbnail unavailable)</i>",
-                reply_markup=keyboard,
-            )
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+    except Exception as e:
+        logger.warning("Thumbnail preview fallback failed for %s: %s", vid, e)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    return await target_msg.answer(caption, reply_markup=keyboard)
 
 
 # ---------------------------------------------------------------------------
-# Bot Commands
+# Commands & Direct Slug Fetch
 # ---------------------------------------------------------------------------
 @router.message(Command("start"))
 async def cmd_start(message: Message):
@@ -505,12 +544,14 @@ async def cmd_start(message: Message):
         await message.answer("Unauthorized.")
         return
     state = await get_state()
-    api_label = f"Local Server ({BOT_API_URL})" if bot_api_mode == "local" else "Telegram Cloud (50 MB limit)"
+    api_label = f"Local Server ({BOT_API_URL})" if bot_api_mode == "local" else "Telegram Cloud (50 MB)"
     await message.answer(
         "<b>Commands</b>\n"
-        "/page &lt;number&gt; — Open a specific page\n"
-        "/resume — Resume from last saved video ID\n"
-        f"Last video ID: <code>{esc(state.get('last_video_id') or 'None')}</code>\n"
+        "/page &lt;number&gt; — Open a page preview\n"
+        "/resume — Continue from last saved slug\n"
+        "/slug &lt;slug_id&gt; — Fetch a video directly by slug\n"
+        "<i>Or just send a slug ID directly as a message.</i>\n\n"
+        f"Last slug: <code>{esc(state.get('last_video_id') or 'None')}</code>\n"
         f"Page hint: {state.get('last_page_hint', 1)}\n"
         f"Bot API: <code>{esc(api_label)}</code>"
     )
@@ -520,6 +561,7 @@ async def cmd_start(message: Message):
 async def cmd_resume(message: Message):
     if not is_admin(message.from_user.id):
         return
+    user_workflow.pop(message.from_user.id, None)
     state = await get_state()
     last_id = state.get("last_video_id")
     hint = int(state.get("last_page_hint", 1))
@@ -531,7 +573,7 @@ async def cmd_resume(message: Message):
             await show_item_preview(message, videos[idx], page, idx, len(videos), max_page, edit=False)
             return
         await message.answer(
-            f"Last video ID <code>{esc(last_id)}</code> not found within ±{MAX_SCAN_PAGES} pages of page {hint}. "
+            f"Last slug <code>{esc(last_id)}</code> not found within ±{MAX_SCAN_PAGES} pages of page {hint}. "
             f"Opening page {hint}."
         )
 
@@ -550,6 +592,7 @@ async def cmd_resume(message: Message):
 async def cmd_page(message: Message, command: CommandObject):
     if not is_admin(message.from_user.id):
         return
+    user_workflow.pop(message.from_user.id, None)
     arg = (command.args or "").strip()
     if arg and not arg.isdigit():
         await message.answer("Usage: /page &lt;number&gt; (e.g. <code>/page 1</code>)")
@@ -564,6 +607,45 @@ async def cmd_page(message: Message, command: CommandObject):
         await message.answer(f"No items found on page {page}.")
         return
     await show_item_preview(message, videos[0], page, 0, len(videos), max_page, edit=False)
+
+
+async def handle_direct_slug(message: Message, slug: str) -> None:
+    slug = slug.strip()
+    if not slug:
+        return
+    try:
+        data = await fetch_api({"action": "video", "id": slug})
+    except Exception as e:
+        await message.answer(f"Could not fetch slug <code>{esc(slug)}</code>: <code>{esc(e)}</code>")
+        return
+
+    if not data.get("ok"):
+        await message.answer(f"Slug <code>{esc(slug)}</code> not found.")
+        return
+
+    item = {
+        "id": data.get("id") or slug,
+        "title": data.get("title", "Untitled"),
+        "thumbnail": data.get("thumbnail", ""),
+        "preview_mp4": data.get("preview_mp4", ""),
+        "duration": data.get("duration", "N/A"),
+    }
+    key = item_key(item)
+    item_cache[key] = item
+    vid_token(key)
+    await show_item_preview(message, item, edit=False, include_nav=False)
+
+
+@router.message(Command("slug"))
+async def cmd_slug(message: Message, command: CommandObject):
+    if not is_admin(message.from_user.id):
+        return
+    user_workflow.pop(message.from_user.id, None)
+    slug = (command.args or "").strip()
+    if not slug:
+        await message.answer("Usage: /slug &lt;slug_id&gt;")
+        return
+    await handle_direct_slug(message, slug)
 
 
 # ---------------------------------------------------------------------------
@@ -586,14 +668,12 @@ async def cb_nav(callback: CallbackQuery):
         state = await get_state()
         vid = token_to_id.get(tok) or state.get("last_video_id")
         if not vid:
-            await callback.message.answer("Video reference expired. Use /resume or /page.")
+            await callback.message.answer("Reference expired. Use /resume or /page.")
             return
 
         stepped = await step_from_video_id(vid, direction=direction, page_hint=page_hint_cache.get(vid))
         if not stepped:
-            await callback.message.answer(
-                f"Could not find video ID <code>{esc(vid)}</code> nearby. Use /page to reload."
-            )
+            await callback.message.answer(f"Could not locate <code>{esc(vid)}</code> nearby. Use /page.")
             return
 
         page, idx, videos, max_page = stepped
@@ -602,19 +682,19 @@ async def cb_nav(callback: CallbackQuery):
         busy_users.discard(uid)
 
 
-@router.callback_query(F.data.startswith("confirm:"))
-async def cb_confirm(callback: CallbackQuery):
+@router.callback_query(F.data.startswith("approve:"))
+async def cb_approve(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
         await callback.answer("Unauthorized.", show_alert=True)
         return
     uid = callback.from_user.id
     if uid in busy_users:
-        await callback.answer("Already fetching a video, please wait...", show_alert=False)
+        await callback.answer("Already processing, please wait...")
         return
 
     busy_users.add(uid)
     try:
-        await callback.answer("Fetching & preparing video...")
+        await callback.answer("Send custom thumbnail next...")
         tok = callback.data.split(":", 1)[1]
         vid = token_to_id.get(tok)
         item = item_cache.get(vid) if vid else None
@@ -622,218 +702,284 @@ async def cb_confirm(callback: CallbackQuery):
             await callback.message.answer("Item expired. Use /resume or /page.")
             return
 
-        detail: dict[str, Any] | None = None
-        attempts: list[str] = []
-        for cid in candidate_ids(item):
-            try:
-                data = await fetch_api({"action": "video", "id": cid})
-                if data.get("ok"):
-                    detail = data
-                    break
-                attempts.append(f"{cid} -> ok=false")
-            except httpx.HTTPStatusError as e:
-                attempts.append(f"{cid} -> HTTP {e.response.status_code}")
-            except Exception as e:
-                attempts.append(f"{cid} -> {type(e).__name__}")
+        # Fetch original thumbnail & show it to admin, asking for required custom thumbnail
+        thumb_url = item.get("thumbnail", "")
+        prompt_text = (
+            f"<b>Original Thumbnail</b>\n"
+            f"Title: {esc(item.get('title', 'Untitled'))}\n"
+            f"Slug: <code>{esc(vid)}</code>\n\n"
+            "📸 <b>Please send the CUSTOM thumbnail photo now (required).</b>"
+        )
 
-        if not detail:
-            await callback.message.answer(
-                "<b>Could not fetch video details.</b>\n"
-                f"Attempts:\n<code>{esc(chr(10).join(attempts))}</code>"
-            )
-            return
-
-        mp4_url = detail.get("mp4", "")
-        thumb_url = detail.get("thumbnail", "") or item.get("thumbnail", "")
-        if not mp4_url:
-            await callback.message.answer("Video API returned no MP4 URL.")
-            return
-
-        tmp_dir = Path(tempfile.mkdtemp(prefix="tg_vid_"))
-        thumb_msg = None
-        video_msg = None
-        token_key = secrets.token_hex(4)
-
+        prompt_msg: Message
+        tmp_dir = Path(tempfile.mkdtemp(prefix="tg_orig_"))
         try:
-            try:
-                video_path, was_trimmed = await download_and_trim(mp4_url, tmp_dir, TRIM_LAST_SECONDS)
-                size_mb = video_path.stat().st_size / (1024 * 1024)
-                logger.info("Prepared video size: %.2f MB (trimmed=%s)", size_mb, was_trimmed)
-                video_to_send: FSInputFile | str = FSInputFile(video_path)
-                trim_note = (
-                    f" (last {int(TRIM_LAST_SECONDS)}s trimmed, {size_mb:.1f} MB)"
-                    if was_trimmed
-                    else f" (untrimmed, {size_mb:.1f} MB)"
-                )
-            except Exception as e:
-                logger.warning("Download failed for %s (%s); falling back to URL.", detail.get("id"), e)
-                video_to_send = mp4_url
-                trim_note = " (direct URL)"
-
-            approve_kb = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        InlineKeyboardButton(
-                            text="🚀 Approve & Send to Channel",
-                            callback_data=f"approve:{token_key}",
-                        ),
-                        InlineKeyboardButton(
-                            text="❌ Cancel",
-                            callback_data=f"cancel:{token_key}",
-                        ),
-                    ]
-                ]
-            )
-            caption = (
-                f"<b>{esc(detail.get('title', 'Untitled'))}</b>\n"
-                f"Duration: {esc(detail.get('duration', 'N/A'))}{trim_note}"
-            )
-
             if thumb_url:
-                try:
-                    thumb_path = tmp_dir / "thumb.jpg"
-                    await download_file(thumb_url, thumb_path, timeout=20.0)
-                    thumb_msg = await callback.message.answer_photo(
-                        photo=FSInputFile(thumb_path), caption=caption
-                    )
-                except Exception as e:
-                    logger.warning("Thumbnail upload failed for %s (%s); continuing.", detail.get("id"), e)
-
-            try:
-                video_msg = await callback.message.answer_video(
-                    video=video_to_send,
-                    caption=caption,
-                    reply_markup=approve_kb,
+                thumb_path = tmp_dir / "orig.jpg"
+                await download_file(thumb_url, thumb_path, timeout=20.0)
+                prompt_msg = await callback.message.answer_photo(
+                    photo=FSInputFile(thumb_path),
+                    caption=prompt_text,
+                    reply_markup=build_cancel_keyboard(),
                 )
-            except TelegramAPIError as e:
-                logger.error("Telegram failed to send video for id=%s: %s", detail.get("id"), e)
-                await callback.message.answer(f"Failed to send video:\n<code>{esc(e)}</code>")
-                return
+            else:
+                prompt_msg = await callback.message.answer(
+                    prompt_text, reply_markup=build_cancel_keyboard()
+                )
+        except Exception as e:
+            logger.warning("Could not send original thumbnail (%s); sending text prompt.", e)
+            prompt_msg = await callback.message.answer(
+                prompt_text, reply_markup=build_cancel_keyboard()
+            )
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-        state = await get_state()
-        detail["_thumb_file_id"] = thumb_msg.photo[-1].file_id if thumb_msg else None
-        detail["_video_file_id"] = video_msg.video.file_id
-        detail["_home_id"] = vid
-        detail["_page_hint"] = page_hint_cache.get(vid, state.get("last_page_hint", 1))
-        pending_cache[token_key] = detail
+        user_workflow[uid] = {
+            "stage": "awaiting_custom_thumb",
+            "item": item,
+            "home_id": vid,
+            "page_hint": page_hint_cache.get(vid),
+            "preview_msg_id": callback.message.message_id,
+            "chat_id": callback.message.chat.id,
+            "cleanup_msg_ids": [prompt_msg.message_id],
+            "custom_thumb_file_id": None,
+            "title_custom": None,
+        }
     finally:
         busy_users.discard(uid)
 
 
-@router.callback_query(F.data.startswith("approve:"))
-async def cb_approve(callback: CallbackQuery, bot: Bot):
+@router.callback_query(F.data == "wf_cancel")
+async def cb_wf_cancel(callback: CallbackQuery, bot: Bot):
     if not is_admin(callback.from_user.id):
         await callback.answer("Unauthorized.", show_alert=True)
         return
+    await callback.answer("Cancelled.")
 
-    token_key = callback.data.split(":", 1)[1]
-    if token_key in busy_approves:
-        await callback.answer("Already posting this video...")
+    uid = callback.from_user.id
+    wf = user_workflow.pop(uid, None)
+    if wf:
+        await delete_messages_safe(bot, wf["chat_id"], wf["cleanup_msg_ids"])
+        # Preview message is still sitting right there with Previous / Next / Approve buttons
+        return
+    await safe_edit_caption(callback.message, "❌ Cancelled.") if callback.message.caption else None
+
+
+async def safe_edit_caption(message: Message, caption: str) -> None:
+    try:
+        await message.edit_caption(caption=caption)
+    except TelegramAPIError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Workflow Inputs: Custom Thumbnail (required) & Custom Title (required)
+# ---------------------------------------------------------------------------
+@router.message(F.photo)
+async def handle_photo_input(message: Message, bot: Bot):
+    uid = message.from_user.id
+    if not is_admin(uid):
+        return
+    wf = user_workflow.get(uid)
+    if not wf or wf.get("stage") != "awaiting_custom_thumb":
         return
 
-    busy_approves.add(token_key)
-    try:
-        await callback.answer()
-        detail = pending_cache.get(token_key)
-        if not detail:
-            await safe_edit_caption(callback.message, "Pending item not found or expired.")
+    wf["custom_thumb_file_id"] = message.photo[-1].file_id
+    # Delete the prompt and user's uploaded custom thumbnail to keep chat clean
+    await delete_messages_safe(bot, wf["chat_id"], wf["cleanup_msg_ids"] + [message.message_id])
+
+    title_prompt = await message.answer(
+        "✏️ <b>Now send the CUSTOM title text (required).</b>\n"
+        f"<i>Original: {esc(wf['item'].get('title', 'Untitled'))}</i>",
+        reply_markup=build_cancel_keyboard(),
+    )
+    wf["stage"] = "awaiting_custom_title"
+    wf["cleanup_msg_ids"] = [title_prompt.message_id]
+
+
+@router.message(F.text & ~F.text.startswith("/"))
+async def handle_text_input(message: Message, bot: Bot):
+    uid = message.from_user.id
+    if not is_admin(uid):
+        return
+    text = (message.text or "").strip()
+    if not text:
+        return
+
+    wf = user_workflow.get(uid)
+    if wf:
+        if wf.get("stage") == "awaiting_custom_thumb":
+            warn = await message.answer("📸 Please send a <b>photo</b> for the custom thumbnail (required).")
+            wf["cleanup_msg_ids"].extend([message.message_id, warn.message_id])
             return
+
+        if wf.get("stage") == "awaiting_custom_title":
+            if uid in busy_users:
+                return
+            busy_users.add(uid)
+            wf["title_custom"] = text
+            user_workflow.pop(uid, None)
+            await delete_messages_safe(bot, wf["chat_id"], wf["cleanup_msg_ids"] + [message.message_id])
+            try:
+                await finalize_and_post(message, bot, wf)
+            finally:
+                busy_users.discard(uid)
+            return
+
+    # Not in workflow: treat plain text as a direct slug lookup
+    await handle_direct_slug(message, text)
+
+
+# ---------------------------------------------------------------------------
+# Final Step: Download, Trim, Post to Channel (with original thumb), Save DB
+# ---------------------------------------------------------------------------
+async def finalize_and_post(message: Message, bot: Bot, wf: dict[str, Any]) -> None:
+    item = wf["item"]
+    home_id = wf["home_id"]
+    page_hint = wf["page_hint"]
+    chat_id = wf["chat_id"]
+    custom_thumb_file_id = wf["custom_thumb_file_id"]
+    title_custom = wf["title_custom"]
+
+    status_msg = await message.answer("⏳ Fetching full video, trimming, and posting to channel...")
+
+    # 1. Fetch full video details
+    detail: dict[str, Any] | None = None
+    attempts: list[str] = []
+    for cid in candidate_ids(item):
+        try:
+            data = await fetch_api({"action": "video", "id": cid})
+            if data.get("ok"):
+                detail = data
+                break
+            attempts.append(f"{cid} -> ok=false")
+        except httpx.HTTPStatusError as e:
+            attempts.append(f"{cid} -> HTTP {e.response.status_code}")
+        except Exception as e:
+            attempts.append(f"{cid} -> {type(e).__name__}")
+
+    if not detail or not detail.get("mp4"):
+        await status_msg.edit_text(
+            "<b>Failed to fetch full video details.</b>\n"
+            f"Attempts:\n<code>{esc(chr(10).join(attempts) or 'no mp4')}</code>"
+        )
+        return
+
+    mp4_url = detail["mp4"]
+    orig_thumb_url = detail.get("thumbnail") or item.get("thumbnail", "")
+    slug = str(detail.get("id") or home_id)
+    orig_title = detail.get("title") or item.get("title", "Untitled")
+    duration = detail.get("duration") or item.get("duration", "N/A")
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="tg_pub_"))
+    try:
+        # 2. Download original thumbnail locally
+        orig_thumb_path: Path | None = None
+        if orig_thumb_url:
+            try:
+                p = tmp_dir / "orig_thumb.jpg"
+                await download_file(orig_thumb_url, p, timeout=30.0)
+                orig_thumb_path = p
+            except Exception as e:
+                logger.warning("Original thumbnail download failed for %s: %s", slug, e)
+
+        # 3. Download & trim full video (falls back to untrimmed)
+        try:
+            video_path, was_trimmed = await download_and_trim(mp4_url, tmp_dir, TRIM_LAST_SECONDS)
+            size_mb = video_path.stat().st_size / (1024 * 1024)
+            logger.info("Final video ready: %.2f MB (trimmed=%s)", size_mb, was_trimmed)
+            video_input: FSInputFile | str = FSInputFile(video_path)
+        except Exception as e:
+            logger.warning("Video download failed (%s); falling back to URL.", e)
+            video_input = mp4_url
 
         if not DB_CHANNEL_ID:
-            await callback.message.answer("No DB_CHANNEL_ID configured in environment/.env.")
+            await status_msg.edit_text("No DB_CHANNEL_ID configured in environment/.env.")
             return
 
-        caption = (
-            f"<b>{esc(detail.get('title', 'Untitled'))}</b>\n"
-            f"Duration: {esc(detail.get('duration', 'N/A'))}"
-        )
-        try:
-            sent_thumb_id = None
-            if detail.get("_thumb_file_id"):
-                sent_thumb = await bot.send_photo(
-                    chat_id=DB_CHANNEL_ID, photo=detail["_thumb_file_id"], caption=caption
-                )
-                sent_thumb_id = sent_thumb.message_id
+        unique_id = await generate_unique_id(7)
+        seq_id = await next_seq_id()
 
-            sent_video = await bot.send_video(
-                chat_id=DB_CHANNEL_ID, video=detail["_video_file_id"], caption=caption
+        channel_caption = (
+            f"<b>{esc(title_custom)}</b>\n"
+            f"ID: <code>{seq_id}</code> | Ref: <code>{unique_id}</code>\n"
+            f"Duration: {esc(duration)}"
+        )
+
+        # 4. Post original thumbnail, custom thumbnail, and video (with original thumbnail attached)
+        try:
+            sent_main_thumb_id = None
+            if orig_thumb_path:
+                sent_main_thumb = await bot.send_photo(
+                    chat_id=DB_CHANNEL_ID,
+                    photo=FSInputFile(orig_thumb_path),
+                    caption=f"MAIN THUMB | {unique_id}",
+                )
+                sent_main_thumb_id = sent_main_thumb.message_id
+
+            sent_custom_thumb = await bot.send_photo(
+                chat_id=DB_CHANNEL_ID,
+                photo=custom_thumb_file_id,
+                caption=f"CUSTOM THUMB | {unique_id}",
             )
+
+            video_kwargs: dict[str, Any] = {
+                "chat_id": DB_CHANNEL_ID,
+                "video": video_input,
+                "caption": channel_caption,
+                "supports_streaming": True,
+            }
+            if orig_thumb_path:
+                video_kwargs["thumbnail"] = FSInputFile(orig_thumb_path)
+
+            sent_video = await bot.send_video(**video_kwargs)
         except TelegramForbiddenError:
-            await callback.message.answer(
+            await status_msg.edit_text(
                 f"Bot cannot post to channel <code>{DB_CHANNEL_ID}</code>. Add it as an admin with post permission."
             )
             return
         except TelegramAPIError as e:
-            logger.exception("Failed posting to channel %s", DB_CHANNEL_ID)
-            await callback.message.answer(f"Channel post error: <code>{esc(e)}</code>")
+            logger.exception("Channel upload failed for %s", slug)
+            await status_msg.edit_text(f"Channel upload failed:\n<code>{esc(e)}</code>")
             return
 
-        pending_cache.pop(token_key, None)
-
+        # 5. Save complete record to MongoDB `videosdb`
         await save_video_record(
             {
-                "id": str(detail.get("id")),
-                "title": detail.get("title"),
-                "duration": detail.get("duration"),
+                "id": seq_id,
+                "unique_id": unique_id,
+                "slug": slug,
                 "channel_id": DB_CHANNEL_ID,
-                "channel_thumb_msg_id": sent_thumb_id,
+                "channel_main_thumb_msg_id": sent_main_thumb_id,
+                "channel_custom_thumb_msg_id": sent_custom_thumb.message_id,
                 "channel_video_msg_id": sent_video.message_id,
+                "duration": duration,
+                "title": orig_title,
+                "title_custom": title_custom,
             }
         )
-
-        home_id = detail.get("_home_id") or detail.get("id")
-        page_hint = detail.get("_page_hint", 1)
         await update_state(video_id=home_id, page_hint=page_hint)
 
-        await safe_edit_caption(
-            callback.message,
-            f"✅ Approved and posted to channel.\nSaved ID: <code>{esc(detail.get('id'))}</code>",
+        # 6. Clean chat (delete old preview & processing message) and send next preview
+        await delete_messages_safe(bot, chat_id, [wf["preview_msg_id"], status_msg.message_id])
+
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"✅ Saved <b>#{seq_id}</b> (<code>{unique_id}</code>) — {esc(title_custom)}",
         )
 
-        stepped = await step_from_video_id(home_id, direction="next", page_hint=page_hint)
-        if stepped:
-            page, idx, videos, max_page = stepped
-            await show_item_preview(
-                callback.message, videos[idx], page, idx, len(videos), max_page, edit=False
-            )
-        else:
-            await callback.message.answer(
-                f"Posted! Couldn't locate <code>{esc(home_id)}</code> to auto-advance. Use /resume or /page."
-            )
+        if page_hint is not None:
+            stepped = await step_from_video_id(home_id, direction="next", page_hint=page_hint)
+            if stepped:
+                page, idx, videos, max_page = stepped
+                await show_item_preview(
+                    message, videos[idx], page, idx, len(videos), max_page, edit=False
+                )
+                return
+
+        await bot.send_message(chat_id=chat_id, text="Use /page, /resume, or send a slug ID for the next video.")
     finally:
-        busy_approves.discard(token_key)
-
-
-@router.callback_query(F.data.startswith("cancel"))
-async def cb_cancel(callback: CallbackQuery):
-    if not is_admin(callback.from_user.id):
-        await callback.answer("Unauthorized.", show_alert=True)
-        return
-    await callback.answer()
-
-    detail = None
-    if ":" in callback.data:
-        token_key = callback.data.split(":", 1)[1]
-        detail = pending_cache.pop(token_key, None)
-
-    await safe_edit_caption(callback.message, "❌ Cancelled.")
-
-    state = await get_state()
-    home_id = (detail or {}).get("_home_id") or state.get("last_video_id")
-    page_hint = (detail or {}).get("_page_hint") or state.get("last_page_hint", 1)
-
-    if home_id:
-        pos = await find_video_position(home_id, page_hint=page_hint)
-        if pos:
-            page, idx, videos, max_page = pos
-            await show_item_preview(
-                callback.message, videos[idx], page, idx, len(videos), max_page, edit=False
-            )
-            return
-
-    await callback.message.answer("Use /resume or /page to continue.")
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 @router.error()
@@ -865,6 +1011,7 @@ async def handle_health(_request: web.Request) -> web.Response:
         {
             "status": "ok" if status_code == 200 else "degraded",
             "mongo": mongo_status,
+            "collection": VIDEOS_COLLECTION,
             "bot_api": bot_api_mode,
         },
         status=status_code,
