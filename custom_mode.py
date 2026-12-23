@@ -1,0 +1,466 @@
+"""Custom album mode: /custom and /mmbaba.
+
+Algorithm:
+  1. Admin sends any number of video / photo / audio / document items.
+  2. Admin writes "done" (or /done).
+  3. Items are planned into Telegram albums (max 10 per album;
+     photo+video mix, audio separate, document separate).
+  4. Bot asks for a thumbnail -> auto-censor with censor.py -> review.
+  5. Bot asks for a headline.
+  6. Thumb + album(s) upload to DB channel, record saves in videosdb
+     with the new structure (channel_video_msg_ids = every album item),
+     and each album also saves into videohubdbbot_albums.
+"""
+import asyncio
+import logging
+import shutil
+import time
+from collections import Counter
+from datetime import datetime, timezone
+from typing import Any
+
+from aiogram import Bot, F, Router
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaAudio,
+    InputMediaDocument,
+    InputMediaPhoto,
+    InputMediaVideo,
+    Message,
+)
+
+import config
+import db
+import state
+from censor import censor_image_file
+from utils import (
+    build_custom_record,
+    chunk_media_items,
+    delete_messages_safe,
+    esc,
+    format_duration,
+    make_temp_dir,
+    media_type_counts,
+)
+
+logger = logging.getLogger("custom_mode")
+router = Router(name="custom_mode")
+
+sessions: dict[int, dict[str, Any]] = {}
+
+
+def clear_session(user_id: int) -> None:
+    sessions.pop(user_id, None)
+
+
+def _new_session(source: str) -> dict[str, Any]:
+    return {
+        "source": source,           # 'custom' | 'mmbaba'
+        "stage": "collecting",      # collecting|thumbnail|censor_review|headline|saving
+        "items": [],
+        "seen": set(),
+        "chunks": [],
+        "thumb_file_id": None,
+        "original_thumb_file_id": None,
+        "headline": None,
+        "status_msg_id": None,
+        "last_status_edit": 0.0,
+        "cleanup_msg_ids": [],
+    }
+
+
+async def activate(message: Message, source: str) -> None:
+    """Called by root /custom and /mmbaba commands."""
+    state.set_mode(message.from_user.id, "custom")
+    sessions[message.from_user.id] = _new_session(source)
+    await message.answer(
+        f"🖼️ <b>{esc(source)} album mode ON</b>\n\n"
+        "Ekhon <b>video / photo / audio / document</b> pathao — 5ta, 10ta, jotogula iccha.\n"
+        "Album forward korleo hobe, prottek item collect hobe.\n\n"
+        "Sob pathano sesh hole likho: <b>done</b> (or /done)\n"
+        "Tarpor thumbnail chaibo → auto-censor → headline → DB save.\n"
+        "/cancel — batil, /api — API mode, /exit — mode off"
+    )
+
+
+def _extract_item(message: Message) -> dict[str, Any] | None:
+    if message.photo:
+        photo = message.photo[-1]
+        return {"type": "photo", "file_id": photo.file_id,
+                "file_unique_id": photo.file_unique_id, "duration": 0}
+    if message.video:
+        v = message.video
+        return {"type": "video", "file_id": v.file_id,
+                "file_unique_id": v.file_unique_id, "duration": v.duration or 0}
+    if message.audio:
+        a = message.audio
+        return {"type": "audio", "file_id": a.file_id,
+                "file_unique_id": a.file_unique_id, "duration": a.duration or 0}
+    if message.voice:
+        v = message.voice
+        return {"type": "audio", "file_id": v.file_id,
+                "file_unique_id": v.file_unique_id, "duration": v.duration or 0}
+    if message.animation:
+        a = message.animation
+        return {"type": "animation", "file_id": a.file_id,
+                "file_unique_id": a.file_unique_id, "duration": a.duration or 0}
+    if message.document:
+        d = message.document
+        return {"type": "document", "file_id": d.file_id,
+                "file_unique_id": d.file_unique_id, "duration": 0}
+    return None
+
+
+def _summary(session: dict[str, Any]) -> str:
+    items = session["items"]
+    counts = media_type_counts(items)
+    count_text = ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none"
+    chunks = chunk_media_items(items)
+    chunk_text = " + ".join(str(len(c)) for c in chunks) or "0"
+    total_duration = sum(int(i.get("duration") or 0) for i in items)
+    return (
+        f"📦 <b>{len(items)} item</b> ({esc(count_text)})\n"
+        f"🖼️ Album plan: <b>{len(chunks)} album</b> ({chunk_text})\n"
+        f"⏱ Duration: {esc(format_duration(total_duration))}"
+    )
+
+
+def _cancel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🚫 Cancel", callback_data="custom_cancel")
+    ]])
+
+
+async def _finish_collecting(message: Message, session: dict[str, Any]) -> None:
+    if not session["items"]:
+        await message.answer("Age kichu video/photo/audio pathao, tarpor <b>done</b> likho.")
+        return
+    session["chunks"] = chunk_media_items(session["items"])
+    session["stage"] = "thumbnail"
+    prompt = await message.answer(
+        f"{_summary(session)}\n\n"
+        "📸 Ekhon <b>thumbnail photo</b> pathao.\n"
+        "Ami censor.py diye check kore sada box diye censor kore preview dekhabo.",
+        reply_markup=_cancel_keyboard(),
+    )
+    session["cleanup_msg_ids"] = [prompt.message_id]
+
+
+# ---------------------------------------------------------------------------
+# Collecting inputs (mode-filtered)
+# ---------------------------------------------------------------------------
+@router.message(Command("done"))
+async def cmd_done(message: Message):
+    uid = message.from_user.id
+    if not state.is_admin(uid):
+        return
+    if state.get_mode(uid) != "custom" or uid not in sessions:
+        await message.answer("Age <b>/custom</b> or <b>/mmbaba</b> diye album mode ON koro.")
+        return
+    session = sessions[uid]
+    if session["stage"] == "collecting":
+        await _finish_collecting(message, session)
+
+
+@router.message(
+    F.func(state.mode_is("custom")),
+    F.photo | F.video | F.audio | F.voice | F.animation | F.document,
+)
+async def handle_media(message: Message, bot: Bot):
+    uid = message.from_user.id
+    if not state.is_admin(uid):
+        return
+    session = sessions.setdefault(uid, _new_session("custom"))
+
+    if session["stage"] == "thumbnail":
+        if message.photo:
+            await _handle_thumbnail(message, bot, session)
+        else:
+            await message.answer("📸 Ekhon sudhu <b>thumbnail photo</b> pathao.")
+        return
+    if session["stage"] != "collecting":
+        await message.answer("Ekhon media neya jabe na — current step sesh koro or /cancel.")
+        return
+
+    item = _extract_item(message)
+    if not item:
+        return
+    if item["file_unique_id"] in session["seen"]:
+        return  # duplicate forward, silently skip
+    if len(session["items"]) >= config.CUSTOM_MAX_ITEMS:
+        await message.answer(f"Max {config.CUSTOM_MAX_ITEMS} item. <b>done</b> likho.")
+        return
+    session["seen"].add(item["file_unique_id"])
+    session["items"].append(item)
+
+    # One editable status message instead of a reply per item.
+    now = time.monotonic()
+    text = f"{_summary(session)}\n\nAro pathao, sesh hole <b>done</b> likho."
+    if session["status_msg_id"] is None:
+        status = await message.answer(text)
+        session["status_msg_id"] = status.message_id
+        session["last_status_edit"] = now
+    elif now - session["last_status_edit"] >= 1.0:
+        session["last_status_edit"] = now
+        try:
+            await bot.edit_message_text(
+                chat_id=message.chat.id, message_id=session["status_msg_id"], text=text
+            )
+        except TelegramAPIError:
+            pass
+
+
+@router.message(F.func(state.mode_is("custom")), F.text, ~F.text.startswith("/"))
+async def handle_text(message: Message, bot: Bot):
+    uid = message.from_user.id
+    if not state.is_admin(uid):
+        return
+    session = sessions.setdefault(uid, _new_session("custom"))
+    text = (message.text or "").strip()
+    stage = session["stage"]
+
+    if stage == "collecting":
+        if text.lower() in ("done", "flush done", "finish", "ses", "shesh"):
+            await _finish_collecting(message, session)
+        else:
+            await message.answer(
+                "Media pathao, sob sesh hole <b>done</b> likho. /cancel diye batil."
+            )
+        return
+    if stage == "thumbnail":
+        await message.answer("📸 <b>Thumbnail photo</b> pathao.")
+        return
+    if stage == "censor_review":
+        await message.answer("Button theke <b>Use Censored / Use Original / Another</b> select koro.")
+        return
+    if stage == "headline":
+        if not text:
+            await message.answer("✏️ Headline text pathao.")
+            return
+        session["headline"] = text
+        await _save_album(message, bot, session)
+        return
+    if stage == "saving":
+        await message.answer("⏳ Save hocche, wait koro...")
+
+
+# ---------------------------------------------------------------------------
+# Thumbnail + censor review
+# ---------------------------------------------------------------------------
+async def _handle_thumbnail(message: Message, bot: Bot, session: dict[str, Any]) -> None:
+    photo = message.photo[-1]
+    session["original_thumb_file_id"] = photo.file_id
+    tmp_dir = make_temp_dir("tg_thumb_")
+    try:
+        orig_path, censored_path = tmp_dir / "thumb.jpg", tmp_dir / "thumb_censored.jpg"
+        await bot.download(photo.file_id, destination=orig_path)
+        was_masked, labels = await asyncio.to_thread(
+            censor_image_file, str(orig_path), str(censored_path)
+        )
+        status = f"🖌 Censored ({', '.join(labels)})" if was_masked else "✅ Clean, censor lage nai"
+        preview = await message.answer_photo(
+            photo=FSInputFile(censored_path),
+            caption=f"<b>Thumbnail Preview</b>\n{esc(status)}\n\nEta use korbo?",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="✅ Use Censored", callback_data="custom_censor:use"),
+                    InlineKeyboardButton(text="🖼 Use Original", callback_data="custom_censor:original"),
+                ],
+                [
+                    InlineKeyboardButton(text="🔁 Another Thumb", callback_data="custom_censor:another"),
+                    InlineKeyboardButton(text="🚫 Cancel", callback_data="custom_cancel"),
+                ],
+            ]),
+        )
+        session["thumb_file_id"] = preview.photo[-1].file_id
+        session["stage"] = "censor_review"
+        session["cleanup_msg_ids"] = [preview.message_id]
+    except Exception as e:
+        logger.warning("Thumbnail censor failed: %s", e)
+        session["thumb_file_id"] = photo.file_id
+        session["stage"] = "headline"
+        await message.answer(
+            "⚠️ Censor check fail, original thumbnail-i neya holo.\n"
+            "✏️ Ekhon <b>headline</b> text pathao."
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@router.callback_query(F.data.startswith("custom_censor:"))
+async def cb_censor(callback: CallbackQuery, bot: Bot):
+    uid = callback.from_user.id
+    session = sessions.get(uid)
+    if not state.is_admin(uid) or not session or session.get("stage") != "censor_review":
+        await callback.answer("No pending thumbnail.")
+        return
+    action = callback.data.split(":", 1)[1]
+    await delete_messages_safe(bot, callback.message.chat.id, session["cleanup_msg_ids"])
+    if action == "another":
+        await callback.answer("Notun thumbnail pathao")
+        session["stage"] = "thumbnail"
+        session["thumb_file_id"] = None
+        prompt = await callback.message.answer(
+            "📸 Notun <b>thumbnail photo</b> pathao.", reply_markup=_cancel_keyboard()
+        )
+        session["cleanup_msg_ids"] = [prompt.message_id]
+        return
+    if action == "original":
+        session["thumb_file_id"] = session["original_thumb_file_id"]
+    await callback.answer("Thumbnail set!")
+    session["stage"] = "headline"
+    prompt = await callback.message.answer(
+        f"{_summary(session)}\n\n✏️ Ekhon <b>headline</b> text pathao.",
+        reply_markup=_cancel_keyboard(),
+    )
+    session["cleanup_msg_ids"] = [prompt.message_id]
+
+
+@router.callback_query(F.data == "custom_cancel")
+async def cb_cancel(callback: CallbackQuery, bot: Bot):
+    uid = callback.from_user.id
+    if not state.is_admin(uid):
+        await callback.answer("Unauthorized.", show_alert=True)
+        return
+    await callback.answer("Cancelled.")
+    session = sessions.pop(uid, None)
+    if session:
+        await delete_messages_safe(bot, callback.message.chat.id, session["cleanup_msg_ids"])
+    sessions[uid] = _new_session(session["source"] if session else "custom")
+    await callback.message.answer("Batil holo. Notun album-er jonno media pathao, or /exit.")
+
+
+# ---------------------------------------------------------------------------
+# Upload album(s) + save new DB structure
+# ---------------------------------------------------------------------------
+def _input_media(item: dict[str, Any], caption: str | None):
+    kwargs = {"media": item["file_id"]}
+    if caption:
+        kwargs["caption"] = caption
+        kwargs["parse_mode"] = ParseMode.HTML
+    media_type = item["type"]
+    if media_type == "photo":
+        return InputMediaPhoto(**kwargs)
+    if media_type == "video":
+        return InputMediaVideo(**kwargs, supports_streaming=True)
+    if media_type == "audio":
+        return InputMediaAudio(**kwargs)
+    return InputMediaDocument(**kwargs)
+
+
+async def _send_chunk(bot: Bot, chunk: list[dict[str, Any]], caption: str):
+    """Returns (sent_messages, media_group_id)."""
+    if len(chunk) == 1:
+        item = chunk[0]
+        common = {"chat_id": config.DB_CHANNEL_ID, "caption": caption}
+        if item["type"] == "photo":
+            sent = await bot.send_photo(photo=item["file_id"], **common)
+        elif item["type"] == "video":
+            sent = await bot.send_video(video=item["file_id"], supports_streaming=True, **common)
+        elif item["type"] == "audio":
+            sent = await bot.send_audio(audio=item["file_id"], **common)
+        elif item["type"] == "animation":
+            sent = await bot.send_animation(animation=item["file_id"], **common)
+        else:
+            sent = await bot.send_document(document=item["file_id"], **common)
+        return [sent], sent.media_group_id
+    media = [
+        _input_media(item, caption if index == 0 else None)
+        for index, item in enumerate(chunk)
+    ]
+    sent_list = await bot.send_media_group(chat_id=config.DB_CHANNEL_ID, media=media)
+    group_id = sent_list[0].media_group_id if sent_list else None
+    return list(sent_list), group_id
+
+
+async def _save_album(message: Message, bot: Bot, session: dict[str, Any]) -> None:
+    if session["stage"] == "saving":
+        return
+    session["stage"] = "saving"
+    headline = session["headline"]
+    chunks = session["chunks"] or chunk_media_items(session["items"])
+    progress = await message.answer(
+        f"⏳ <b>{esc(headline)}</b>\nAlbum upload + DB save hocche..."
+    )
+    uploaded_ids: list[int] = []
+    try:
+        if not config.DB_CHANNEL_ID:
+            raise RuntimeError("No DB_CHANNEL_ID configured")
+        unique_id = await db.generate_unique_id(7)
+        seq_id = await db.next_seq_id()
+        total_duration = sum(int(i.get("duration") or 0) for i in session["items"])
+        caption = (
+            f"<b>{esc(headline)}</b>\n"
+            f"ID: <code>{seq_id}</code> | Ref: <code>{unique_id}</code>\n"
+            f"Items: {len(session['items'])} | Albums: {len(chunks)}\n"
+            f"Duration: {esc(format_duration(total_duration))}"
+        )
+
+        sent_thumb = await bot.send_photo(
+            chat_id=config.DB_CHANNEL_ID,
+            photo=session["thumb_file_id"],
+            caption=f"CUSTOM THUMB | {unique_id}",
+        )
+        uploaded_ids.append(sent_thumb.message_id)
+
+        message_ids: list[int] = []
+        album_maps: list[tuple[str | None, list[int]]] = []
+        for index, chunk in enumerate(chunks):
+            sent_list, group_id = await _send_chunk(
+                bot, chunk, caption if index == 0 else ""
+            )
+            ids = [m.message_id for m in sent_list]
+            uploaded_ids += ids
+            message_ids += ids
+            if len(ids) > 1:
+                album_maps.append((group_id, ids))
+            try:
+                await progress.edit_text(
+                    f"⏳ <b>{esc(headline)}</b>\n"
+                    f"Album {index + 1}/{len(chunks)} uploaded ({len(message_ids)} item)..."
+                )
+            except TelegramAPIError:
+                pass
+
+        for group_id, ids in album_maps:
+            await db.save_album_map(config.DB_CHANNEL_ID, group_id, ids)
+
+        record = build_custom_record(
+            seq_id=seq_id,
+            unique_id=unique_id,
+            source=session["source"],
+            channel_id=config.DB_CHANNEL_ID,
+            custom_thumb_msg_id=sent_thumb.message_id,
+            message_ids=message_ids,
+            album_count=len(chunks),
+            items=session["items"],
+            headline=headline,
+            created_at=datetime.now(timezone.utc),
+        )
+        await db.save_video_record(record)
+        uploaded_ids = []  # saved: keep channel posts
+
+        source = session["source"]
+        sessions[message.from_user.id] = _new_session(source)
+        await progress.edit_text(
+            f"✅ <b>Saved #{seq_id}</b> (<code>{unique_id}</code>)\n"
+            f"<b>{esc(headline)}</b>\n"
+            f"🖼️ {len(message_ids)} item, {len(chunks)} album\n"
+            f"Msg IDs: <code>{','.join(str(i) for i in message_ids)}</code>\n\n"
+            "Notun album-er jonno media pathao, or /api /exit."
+        )
+    except Exception as e:
+        logger.exception("Custom album save failed")
+        if uploaded_ids:  # no orphan channel posts
+            await delete_messages_safe(bot, config.DB_CHANNEL_ID, uploaded_ids)
+        session["stage"] = "headline"
+        await progress.edit_text(
+            f"❌ <b>Save failed:</b> <code>{esc(e)}</code>\n"
+            "Headline abar pathale retry hobe, or /cancel."
+        )

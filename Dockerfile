@@ -7,5 +7,6 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bot.py .
-CMD ["python", "bot.py"]
+# Root + mode modules (old bot.py is not used)
+COPY app.py api_mode.py custom_mode.py censor.py config.py db.py state.py utils.py ./
+CMD ["python", "app.py"]
