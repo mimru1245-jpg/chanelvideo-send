@@ -1,7 +1,8 @@
-"""Custom album mode: /custom and /mmbaba.
+"""Custom environment: /custom.
 
 Algorithm:
-  1. Admin sends any number of video / photo / audio / document items.
+  1. Admin sends album(s) and/or single video / photo / audio /
+     document items. NO trimming of any kind in custom.
   2. Admin writes "done" (or /done).
   3. Items are planned into Telegram albums (max 10 per album;
      photo+video mix, audio separate, document separate).
@@ -59,9 +60,9 @@ def clear_session(user_id: int) -> None:
     sessions.pop(user_id, None)
 
 
-def _new_session(source: str) -> dict[str, Any]:
+def _new_session() -> dict[str, Any]:
     return {
-        "source": source,           # 'custom' | 'mmbaba'
+        "source": "custom",
         "stage": "collecting",      # collecting|thumbnail|censor_review|headline|saving
         "items": [],
         "seen": set(),
@@ -75,17 +76,19 @@ def _new_session(source: str) -> dict[str, Any]:
     }
 
 
-async def activate(message: Message, source: str) -> None:
-    """Called by root /custom and /mmbaba commands."""
-    state.set_mode(message.from_user.id, "custom")
-    sessions[message.from_user.id] = _new_session(source)
+async def activate(message: Message, user_id: int | None = None) -> None:
+    """Called by root /custom command."""
+    uid = user_id or message.from_user.id
+    state.set_mode(uid, "custom")
+    sessions[uid] = _new_session()
     await message.answer(
-        f"🖼️ <b>{esc(source)} album mode ON</b>\n\n"
-        "Ekhon <b>video / photo / audio / document</b> pathao — 5ta, 10ta, jotogula iccha.\n"
-        "Album forward korleo hobe, prottek item collect hobe.\n\n"
+        "🖼️ <b>CUSTOM environment ON</b>\n\n"
+        "Ekhon <b>album</b> pathao, or <b>single video / photo / audio</b> pathao — jotogula iccha.\n"
+        "Album thakle album-i thakbe, single thakle bot album baniye nibe. Kichu miss hobe na.\n"
+        "Kono trim hobe na.\n\n"
         "Sob pathano sesh hole likho: <b>done</b> (or /done)\n"
         "Tarpor thumbnail chaibo → auto-censor → headline → DB save.\n"
-        "/cancel — batil, /api — API mode, /exit — mode off"
+        "/cancel — batil, /mm — MM environment"
     )
 
 
@@ -161,7 +164,7 @@ async def cmd_done(message: Message):
     if not state.is_admin(uid):
         return
     if state.get_mode(uid) != "custom" or uid not in sessions:
-        await message.answer("Age <b>/custom</b> or <b>/mmbaba</b> diye album mode ON koro.")
+        await message.answer("Age <b>/custom</b> diye custom environment ON koro.")
         return
     session = sessions[uid]
     if session["stage"] == "collecting":
@@ -176,7 +179,7 @@ async def handle_media(message: Message, bot: Bot):
     uid = message.from_user.id
     if not state.is_admin(uid):
         return
-    session = sessions.setdefault(uid, _new_session("custom"))
+    session = sessions.setdefault(uid, _new_session())
 
     if session["stage"] == "thumbnail":
         if message.photo:
@@ -221,7 +224,7 @@ async def handle_text(message: Message, bot: Bot):
     uid = message.from_user.id
     if not state.is_admin(uid):
         return
-    session = sessions.setdefault(uid, _new_session("custom"))
+    session = sessions.setdefault(uid, _new_session())
     text = (message.text or "").strip()
     stage = session["stage"]
 
@@ -332,7 +335,7 @@ async def cb_cancel(callback: CallbackQuery, bot: Bot):
     session = sessions.pop(uid, None)
     if session:
         await delete_messages_safe(bot, callback.message.chat.id, session["cleanup_msg_ids"])
-    sessions[uid] = _new_session(session["source"] if session else "custom")
+    sessions[uid] = _new_session()
     await callback.message.answer("Batil holo. Notun album-er jonno media pathao, or /exit.")
 
 
@@ -362,7 +365,10 @@ async def _send_chunk(bot: Bot, chunk: list[dict[str, Any]], caption: str):
         if item["type"] == "photo":
             sent = await bot.send_photo(photo=item["file_id"], **common)
         elif item["type"] == "video":
-            sent = await bot.send_video(video=item["file_id"], supports_streaming=True, **common)
+            sent = await bot.send_video(
+                video=item["file_id"],
+                supports_streaming=True, **common,
+            )
         elif item["type"] == "audio":
             sent = await bot.send_audio(audio=item["file_id"], **common)
         elif item["type"] == "animation":
@@ -446,14 +452,13 @@ async def _save_album(message: Message, bot: Bot, session: dict[str, Any]) -> No
         await db.save_video_record(record)
         uploaded_ids = []  # saved: keep channel posts
 
-        source = session["source"]
-        sessions[message.from_user.id] = _new_session(source)
+        sessions[message.from_user.id] = _new_session()
         await progress.edit_text(
             f"✅ <b>Saved #{seq_id}</b> (<code>{unique_id}</code>)\n"
             f"<b>{esc(headline)}</b>\n"
             f"🖼️ {len(message_ids)} item, {len(chunks)} album\n"
             f"Msg IDs: <code>{','.join(str(i) for i in message_ids)}</code>\n\n"
-            "Notun album-er jonno media pathao, or /api /exit."
+            "Notun album-er jonno media pathao, or /mm."
         )
     except Exception as e:
         logger.exception("Custom album save failed")

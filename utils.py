@@ -121,7 +121,7 @@ def build_custom_record(
         "id": seq_id,
         "unique_id": unique_id,
         "slug": f"custom-{unique_id}",
-        "source": source,  # 'custom' | 'mmbaba'
+        "source": source,  # 'custom'
         "channel_id": channel_id,
         "channel_main_thumb_msg_id": None,
         "channel_custom_thumb_msg_id": custom_thumb_msg_id,

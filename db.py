@@ -1,4 +1,4 @@
-"""MongoDB layer shared by api_mode and custom_mode."""
+"""MongoDB layer shared by mm_mode and custom_mode."""
 import logging
 import secrets
 import string

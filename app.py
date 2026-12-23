@@ -1,13 +1,12 @@
-"""Root file only: mode routing + startup. No feature logic lives here.
+"""Root file only: environment switching + startup. No feature logic here.
 
-  /api     -> api_mode.py    (current app work: preview/approve/queue)
-  /custom  -> custom_mode.py (send media -> done -> album -> thumb -> headline)
-  /mmbaba  -> custom_mode.py (same album algorithm, source='mmbaba')
-  /exit    -> mode off
+  /mm      -> mm_mode.py     (original app bot: preview/approve/queue)
+  /custom  -> custom_mode.py (album/single media -> done -> album ->
+                              thumbnail -> headline -> channel + DB save)
+  /cancel  -> cancel current environment work
 
-Each mode file only handles updates while its mode is active for that
-admin (state.py), so API and custom work never conflict.
-bot.py from the old repo is ignored / not used.
+One environment active at a time per admin (state.py), so MM and
+custom work never conflict. bot.py from the old repo is ignored.
 """
 import asyncio
 import logging
@@ -28,7 +27,7 @@ from aiogram.types import (
     Message,
 )
 
-import api_mode
+import mm_mode
 import config
 import custom_mode
 import db
@@ -68,33 +67,26 @@ class CompatAiohttpSession(AiohttpSession):
 
 
 def mode_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="🌐 API Mode", callback_data="mode:api"),
-            InlineKeyboardButton(text="🖼️ Custom Album", callback_data="mode:custom"),
-        ],
-        [
-            InlineKeyboardButton(text="🎬 MM Baba Album", callback_data="mode:mmbaba"),
-            InlineKeyboardButton(text="⏹ Mode Off", callback_data="mode:exit"),
-        ],
-    ])
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🌐 MM", callback_data="mode:mm"),
+        InlineKeyboardButton(text="🖼️ Custom Album", callback_data="mode:custom"),
+    ]])
 
 
 async def show_menu(message: Message) -> None:
-    mode = state.get_mode(message.from_user.id) or "off"
+    mode = state.get_mode(message.from_user.id) or "none — /mm or /custom dao"
     await message.answer(
         "<b>Channel Video Send Bot</b>\n"
-        f"Current mode: <b>{esc(mode)}</b>\n\n"
-        "🌐 <b>/api</b> — API preview / approve / queue\n"
-        "🖼️ <b>/custom</b> — media pathao → done → album → thumbnail → headline\n"
-        "🎬 <b>/mmbaba</b> — same album algorithm, new DB structure-e save\n"
-        "⏹ <b>/exit</b> — mode off, <b>/cancel</b> — current kaj batil\n\n"
+        f"Current environment: <b>{esc(mode)}</b>\n\n"
+        "🌐 <b>/mm</b> — ager app bot: preview / approve / queue\n"
+        "🖼️ <b>/custom</b> — album or single media → done → album → thumbnail → headline\n"
+        "<b>/cancel</b> — current kaj batil\n\n"
         f"Bot API: <code>{esc(bot_api_mode)}</code>",
         reply_markup=mode_keyboard(),
     )
 
 
-@router.message(Command("start", "menu", "help"))
+@router.message(Command("start"))
 async def cmd_start(message: Message):
     if not state.is_admin(message.from_user.id):
         await message.answer("Unauthorized.")
@@ -102,13 +94,13 @@ async def cmd_start(message: Message):
     await show_menu(message)
 
 
-@router.message(Command("api"))
-async def cmd_api(message: Message):
+@router.message(Command("mm"))
+async def cmd_mm(message: Message):
     if not state.is_admin(message.from_user.id):
         await message.answer("Unauthorized.")
         return
     custom_mode.clear_session(message.from_user.id)
-    await api_mode.activate(message)
+    await mm_mode.activate(message)
 
 
 @router.message(Command("custom"))
@@ -116,28 +108,8 @@ async def cmd_custom(message: Message):
     if not state.is_admin(message.from_user.id):
         await message.answer("Unauthorized.")
         return
-    api_mode.clear_workflow(message.from_user.id)
-    await custom_mode.activate(message, source="custom")
-
-
-@router.message(Command("mmbaba"))
-async def cmd_mmbaba(message: Message):
-    if not state.is_admin(message.from_user.id):
-        await message.answer("Unauthorized.")
-        return
-    api_mode.clear_workflow(message.from_user.id)
-    await custom_mode.activate(message, source="mmbaba")
-
-
-@router.message(Command("exit", "stop"))
-async def cmd_exit(message: Message):
-    if not state.is_admin(message.from_user.id):
-        return
-    uid = message.from_user.id
-    state.set_mode(uid, None)
-    api_mode.clear_workflow(uid)
-    custom_mode.clear_session(uid)
-    await message.answer("⏹ Mode off. /api, /custom or /mmbaba diye abar ON koro.")
+    mm_mode.clear_workflow(message.from_user.id)
+    await custom_mode.activate(message)
 
 
 @router.message(Command("cancel"))
@@ -146,12 +118,12 @@ async def cmd_cancel(message: Message):
         return
     uid = message.from_user.id
     mode = state.get_mode(uid)
-    api_mode.clear_workflow(uid)
+    mm_mode.clear_workflow(uid)
     custom_mode.clear_session(uid)
     if mode == "custom":
         # stay in custom mode with a fresh empty session
-        custom_mode.sessions[uid] = custom_mode._new_session("custom")
-        await message.answer("Batil holo. Notun album-er jonno media pathao, or /exit.")
+        custom_mode.sessions[uid] = custom_mode._new_session()
+        await message.answer("Batil holo. Notun album-er jonno media pathao, or /mm.")
     else:
         await message.answer("Batil holo.")
 
@@ -163,18 +135,13 @@ async def cb_mode(callback: CallbackQuery):
         await callback.answer("Unauthorized.", show_alert=True)
         return
     choice = callback.data.split(":", 1)[1]
-    await callback.answer(f"Mode: {choice}")
-    if choice == "api":
+    await callback.answer(f"Environment: {choice}")
+    if choice == "mm":
         custom_mode.clear_session(uid)
-        await api_mode.activate(callback.message)
-    elif choice in ("custom", "mmbaba"):
-        api_mode.clear_workflow(uid)
-        await custom_mode.activate(callback.message, source=choice)
-    else:
-        state.set_mode(uid, None)
-        api_mode.clear_workflow(uid)
-        custom_mode.clear_session(uid)
-        await callback.message.answer("⏹ Mode off.")
+        await mm_mode.activate(callback.message, user_id=uid)
+    elif choice == "custom":
+        mm_mode.clear_workflow(uid)
+        await custom_mode.activate(callback.message, user_id=uid)
 
 
 @router.error()
@@ -200,10 +167,10 @@ async def handle_health(_request: web.Request) -> web.Response:
             "mongo": "connected" if mongo_ok else "error",
             "collection": config.VIDEOS_COLLECTION,
             "bot_api": bot_api_mode,
-            "api_queue": {
-                "done": api_mode.queue_stats["done"],
-                "failed": api_mode.queue_stats["failed"],
-                "pending": len(api_mode.queued_slugs),
+            "mm_queue": {
+                "done": mm_mode.queue_stats["done"],
+                "failed": mm_mode.queue_stats["failed"],
+                "pending": len(mm_mode.queued_slugs),
             },
         },
         status=200 if mongo_ok else 503,
@@ -259,17 +226,17 @@ async def main() -> None:
         logger.error("Missing BOT_TOKEN in environment/.env")
         return
     if not config.API_BASE_URL:
-        logger.warning("API_BASE_URL not set: /api mode will fail, custom mode works.")
+        logger.warning("API_BASE_URL not set: /mm environment will fail, /custom works.")
     cleanup_old_temp_dirs()
     await db.init_mongo()
     http_runner = await start_http_server()
     bot = await create_bot()
 
     dp = Dispatcher()
-    dp.include_router(router)          # root mode commands first
+    dp.include_router(router)          # root environment commands first
     dp.include_router(custom_mode.router)
-    dp.include_router(api_mode.router)
-    worker = asyncio.create_task(api_mode.queue_worker(bot))
+    dp.include_router(mm_mode.router)
+    worker = asyncio.create_task(mm_mode.queue_worker(bot))
 
     logger.info(
         "Bot starting (api=%s, admins=%s, channel=%s)...",

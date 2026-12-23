@@ -37,7 +37,7 @@ BOT_API_URL = os.getenv("BOT_API_URL", "").strip().rstrip("/")
 BOT_API_IS_LOCAL = os.getenv("BOT_API_IS_LOCAL", "false").lower() == "true"
 BOT_API_TIMEOUT = _int_env("BOT_API_TIMEOUT", 600)
 
-TRIM_LAST_SECONDS = float(os.getenv("TRIM_LAST_SECONDS", "4") or 4)
+TRIM_LAST_SECONDS = float(os.getenv("TRIM_LAST_SECONDS", "4") or 4)  # MM environment only; custom never trims
 MAX_SCAN_PAGES = _int_env("MAX_SCAN_PAGES", 5)
 PAGE_CACHE_TTL = _int_env("PAGE_CACHE_TTL", 3600)
 CUSTOM_MAX_ITEMS = _int_env("CUSTOM_MAX_ITEMS", 100)

@@ -1,46 +1,54 @@
-# chanelvideo-send v2 — root + mode modules
+# chanelvideo-send — /mm + /custom environments
 
 Old `bot.py` is ignored. `app.py` is only the root/router.
+One bot, two environments, switch by command. No `/api` command.
 
 ```
-app.py          root: /start /api /custom /mmbaba /exit /cancel, startup, health
-api_mode.py     /api mode: API preview, approve, censor thumb, title, queue,
-                download + trim last 4s, upload, videosdb save
-custom_mode.py  /custom + /mmbaba album algorithm (below)
+app.py          root: /start /mm /custom /cancel, startup, health
+mm_mode.py      /mm environment: original app bot — preview, approve,
+                censor thumb, title, queue, download + trim last 4s,
+                upload, videosdb save
+custom_mode.py  /custom environment: album algorithm (below), NO trim
 censor.py       NudeNet thumbnail censor (censor_image_file)
 config.py       all env settings
 db.py           MongoDB: videosdb, counters, state, videohubdbbot_albums
-state.py        per-admin active mode (api/custom/off) — no conflicts
+state.py        per-admin active environment (mm/custom) — no conflicts
 utils.py        album chunking, download, trim, record builder
 ```
 
 ## Commands
-- `/start` — mode menu with buttons
-- `/api` — API mode ON: `/page`, `/resume`, `/slug`, `/queue`, `/refresh`
-- `/custom` — custom album mode
-- `/mmbaba` — same album algorithm, record `source: "mmbaba"`
+- `/start` — current environment + MM / Custom buttons
+- `/mm` — MM environment ON (original app bot): `/page`, `/resume`,
+  `/slug`, `/queue`, `/refresh`, preview, approve, censor thumb,
+  title, background queue, trim last 4s, upload, save
+- `/custom` — custom album environment
 - `/done` — finish collecting (or just write `done`)
-- `/cancel` — cancel current work, `/exit` — mode off
+- `/cancel` — cancel current environment work
 
-Only one mode is active per admin at a time. Switching mode clears the
-other mode's half-finished workflow.
+Only one environment is active per admin at a time. Switching clears
+the other environment's half-finished work; the MM background queue
+keeps running.
 
-## Custom album algorithm
-1. `/custom` or `/mmbaba`
-2. Send any number of **video / photo / audio / document** items
-   (forwarding an album also works; duplicates are skipped, max
-   `CUSTOM_MAX_ITEMS`, default 100). One status message shows count +
-   album plan.
+## Custom album algorithm (no trimming at all)
+1. `/custom`
+2. Send **album(s)** and/or **single** video / photo / audio /
+   document items, any number (duplicates skipped, max
+   `CUSTOM_MAX_ITEMS`, default 100). Album items and single items are
+   all collected — nothing is missed. One status message shows count
+   + album plan.
 3. Write **`done`** (or `/done`).
-4. Album plan: Telegram albums hold max 10. Photo+video mix together,
+4. Album plan: an album stays an album; single items are made into
+   album(s). Telegram albums hold max 10. Photo+video mix together,
    audio only with audio, documents only with documents, animation
-   alone. Example: 25 videos = 3 albums (10 + 10 + 5).
+   alone. Example: 25 videos = 3 albums (10 + 10 + 5). A single item
+   alone is posted as a single message.
 5. Bot asks for a **thumbnail photo** → `censor.py` checks/masks it →
    preview with **Use Censored / Use Original / Another Thumb**.
 6. Bot asks for a **headline**.
-7. Upload: censored thumb, then album(s), to `DB_CHANNEL_ID`.
-   Save in `videosdb` (new structure) + each album in
-   `videohubdbbot_albums` so videohubdbbot can expand any single ID.
+7. **No trim** — media uploads exactly as sent. Thumbnail + album(s)
+   post to `DB_CHANNEL_ID`, record saves in `videosdb` (new
+   structure) + each album in `videohubdbbot_albums` so
+   videohubdbbot can expand any single ID.
 
 Saved record:
 ```json
@@ -57,7 +65,7 @@ Saved record:
   "created_at": "..."
 }
 ```
-API mode records use the same fields with `source: "api"`,
+MM environment records use the same fields with `source: "mm"`,
 `channel_video_msg_ids: [<one id>]`.
 
 If upload/save fails midway, already-uploaded channel messages are
@@ -75,3 +83,18 @@ Docker: `docker build -t chanelvideo-send . && docker run --env-file .env chanel
 
 Optional: put `640m.onnx` next to the code for the bigger censor model,
 otherwise the default NudeNet model is used.
+
+## Railway + Local Bot API server
+If the bot and the `telegram-bot-api` server are **two separate Railway
+services** (separate containers/filesystems), use:
+```env
+BOT_API_URL=http://<api-service>.railway.internal:8081
+BOT_API_IS_LOCAL=false
+```
+`BOT_API_IS_LOCAL=true` only when bot and API server run in the **same
+container / same filesystem**, because then file paths are passed
+directly instead of uploading file contents. With separate Railway
+services, `true` makes uploads/downloads look for files on the wrong
+filesystem and fail. `false` still uses your Local Bot API server (big
+file limits), files just travel over HTTP. `BOT_API_URL` is the server
+base only — no `/bot<token>` suffix.

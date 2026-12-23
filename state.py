@@ -1,6 +1,6 @@
 """Per-admin active mode: None | 'api' | 'custom'.
 
-Root app.py owns mode switching. api_mode.py and custom_mode.py only run
+Root app.py owns mode switching. mm_mode.py and custom_mode.py only run
 their handlers when their own mode is active, so the two never conflict.
 """
 from config import ADMIN_IDS
