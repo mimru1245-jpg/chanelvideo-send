@@ -98,3 +98,16 @@ services, `true` makes uploads/downloads look for files on the wrong
 filesystem and fail. `false` still uses your Local Bot API server (big
 file limits), files just travel over HTTP. `BOT_API_URL` is the server
 base only — no `/bot<token>` suffix.
+
+## Thumbnail download failure (local API 404)
+Censor needs to download the thumbnail. Download now rechecks:
+local API 3 attempts (fresh getFile each time), then Telegram
+official cloud API fallback. If all fail, the bot warns in chat
+with the local API URL + error and shows **Recheck Censor** /
+**Use Original** buttons. Use Original uploads the thumbnail to
+the DB channel via Telegram official API (local API fallback if
+official rejects the file_id). A persistent 404 on
+`/file/bot<token>/...` means the local server does not have the
+file (wrong service URL, multiple replicas, or no volume) — check
+`BOT_API_URL` points at the telegram-bot-api service and
+`BOT_API_IS_LOCAL=false` for separate Railway services.

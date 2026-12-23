@@ -44,6 +44,8 @@ from utils import (
     build_custom_record,
     chunk_media_items,
     delete_messages_safe,
+    download_telegram_file,
+    make_official_bot,
     esc,
     format_duration,
     make_temp_dir,
@@ -69,6 +71,7 @@ def _new_session() -> dict[str, Any]:
         "chunks": [],
         "thumb_file_id": None,
         "original_thumb_file_id": None,
+        "thumb_use_official": False,
         "headline": None,
         "status_msg_id": None,
         "last_status_edit": 0.0,
@@ -256,13 +259,15 @@ async def handle_text(message: Message, bot: Bot):
 # ---------------------------------------------------------------------------
 # Thumbnail + censor review
 # ---------------------------------------------------------------------------
-async def _handle_thumbnail(message: Message, bot: Bot, session: dict[str, Any]) -> None:
-    photo = message.photo[-1]
-    session["original_thumb_file_id"] = photo.file_id
+async def _handle_thumbnail(
+    message: Message, bot: Bot, session: dict[str, Any], file_id: str | None = None
+) -> None:
+    file_id = file_id or message.photo[-1].file_id
+    session["original_thumb_file_id"] = file_id
     tmp_dir = make_temp_dir("tg_thumb_")
     try:
         orig_path, censored_path = tmp_dir / "thumb.jpg", tmp_dir / "thumb_censored.jpg"
-        await bot.download(photo.file_id, destination=orig_path)
+        await download_telegram_file(bot, file_id, orig_path)
         was_masked, labels = await asyncio.to_thread(
             censor_image_file, str(orig_path), str(censored_path)
         )
@@ -282,16 +287,35 @@ async def _handle_thumbnail(message: Message, bot: Bot, session: dict[str, Any])
             ]),
         )
         session["thumb_file_id"] = preview.photo[-1].file_id
+        session["thumb_use_official"] = False
         session["stage"] = "censor_review"
         session["cleanup_msg_ids"] = [preview.message_id]
     except Exception as e:
-        logger.warning("Thumbnail censor failed: %s", e)
-        session["thumb_file_id"] = photo.file_id
-        session["stage"] = "headline"
-        await message.answer(
-            "⚠️ Censor check fail, original thumbnail-i neya holo.\n"
-            "✏️ Ekhon <b>headline</b> text pathao."
+        logger.warning("Thumbnail censor failed after rechecks: %s", e)
+        session["thumb_file_id"] = file_id
+        session["stage"] = "censor_review"
+        local_url = config.BOT_API_URL or "(not set — official API)"
+        warning = await message.answer(
+            "⚠️ <b>Thumbnail download/censor fail</b> (3 bar recheck + official API try koreo hoy nai).\n\n"
+            f"Local API URL: <code>{esc(local_url)}</code>\n"
+            f"Error: <code>{esc(str(e)[:200])}</code>\n\n"
+            "Local API server-er <code>/file/</code> download route kaj kortese na "
+            "(404 hole server-e file nai / replica alada / volume nai). "
+            "<code>BOT_API_IS_LOCAL=false</code> ache kina check koro.\n\n"
+            "🔁 <b>Recheck Censor</b> — abar try korbo\n"
+            "🖼 <b>Use Original</b> — censor chara, Telegram <b>official API</b> diye channel-e upload hobe",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="🔁 Recheck Censor", callback_data="custom_censor:retry"),
+                    InlineKeyboardButton(text="🖼 Use Original", callback_data="custom_censor:original"),
+                ],
+                [
+                    InlineKeyboardButton(text="🔁 Another Thumb", callback_data="custom_censor:another"),
+                    InlineKeyboardButton(text="🚫 Cancel", callback_data="custom_cancel"),
+                ],
+            ]),
         )
+        session["cleanup_msg_ids"] = [warning.message_id]
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -305,6 +329,13 @@ async def cb_censor(callback: CallbackQuery, bot: Bot):
         return
     action = callback.data.split(":", 1)[1]
     await delete_messages_safe(bot, callback.message.chat.id, session["cleanup_msg_ids"])
+    if action == "retry":
+        await callback.answer("Recheck kortesi...")
+        await _handle_thumbnail(
+            callback.message, bot, session,
+            file_id=session["original_thumb_file_id"],
+        )
+        return
     if action == "another":
         await callback.answer("Notun thumbnail pathao")
         session["stage"] = "thumbnail"
@@ -316,6 +347,10 @@ async def cb_censor(callback: CallbackQuery, bot: Bot):
         return
     if action == "original":
         session["thumb_file_id"] = session["original_thumb_file_id"]
+        # Original thumbnail uploads via Telegram official cloud API.
+        session["thumb_use_official"] = True
+    else:
+        session["thumb_use_official"] = False
     await callback.answer("Thumbnail set!")
     session["stage"] = "headline"
     prompt = await callback.message.answer(
@@ -336,7 +371,7 @@ async def cb_cancel(callback: CallbackQuery, bot: Bot):
     if session:
         await delete_messages_safe(bot, callback.message.chat.id, session["cleanup_msg_ids"])
     sessions[uid] = _new_session()
-    await callback.message.answer("Batil holo. Notun album-er jonno media pathao, or /exit.")
+    await callback.message.answer("Batil holo. Notun album-er jonno media pathao, or /mm.")
 
 
 # ---------------------------------------------------------------------------
@@ -408,11 +443,32 @@ async def _save_album(message: Message, bot: Bot, session: dict[str, Any]) -> No
             f"Duration: {esc(format_duration(total_duration))}"
         )
 
-        sent_thumb = await bot.send_photo(
-            chat_id=config.DB_CHANNEL_ID,
-            photo=session["thumb_file_id"],
-            caption=f"CUSTOM THUMB | {unique_id}",
-        )
+        if session.get("thumb_use_official"):
+            official = make_official_bot()
+            try:
+                sent_thumb = await official.send_photo(
+                    chat_id=config.DB_CHANNEL_ID,
+                    photo=session["thumb_file_id"],
+                    caption=f"CUSTOM THUMB | {unique_id}",
+                )
+                logger.info("Original thumbnail uploaded via Telegram official API.")
+            except Exception as e:
+                logger.warning(
+                    "Official API thumbnail upload failed (%s); local API fallback.", e
+                )
+                sent_thumb = await bot.send_photo(
+                    chat_id=config.DB_CHANNEL_ID,
+                    photo=session["thumb_file_id"],
+                    caption=f"CUSTOM THUMB | {unique_id}",
+                )
+            finally:
+                await official.session.close()
+        else:
+            sent_thumb = await bot.send_photo(
+                chat_id=config.DB_CHANNEL_ID,
+                photo=session["thumb_file_id"],
+                caption=f"CUSTOM THUMB | {unique_id}",
+            )
         uploaded_ids.append(sent_thumb.message_id)
 
         message_ids: list[int] = []

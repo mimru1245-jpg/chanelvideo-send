@@ -38,6 +38,60 @@ def cleanup_old_temp_dirs() -> None:
             logger.warning("Temp cleanup skipped for %s: %s", base, e)
 
 
+def make_official_bot():
+    """Bot on Telegram's official cloud API (api.telegram.org),
+    regardless of BOT_API_URL local server setting."""
+    from aiogram import Bot
+    from aiogram.client.default import DefaultBotProperties
+    from aiogram.client.session.aiohttp import AiohttpSession
+    from aiogram.enums import ParseMode
+
+    return Bot(
+        token=config.BOT_TOKEN,
+        session=AiohttpSession(timeout=config.BOT_API_TIMEOUT),
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+
+
+async def download_telegram_file(bot, file_id: str, destination: Path) -> str:
+    """Download with recheck: retry the configured (local) API server
+    3 times with a fresh getFile each time; if that still fails and a
+    local BOT_API_URL is set, fall back to Telegram official cloud API.
+    Returns 'local' or 'official'. Raises the last error if all fail."""
+    last_error: Exception | None = None
+    for attempt in range(1, 4):
+        try:
+            await bot.download(file_id, destination=destination)
+            if destination.exists() and destination.stat().st_size > 0:
+                return "local" if config.BOT_API_URL else "official"
+            raise RuntimeError("downloaded file is empty")
+        except Exception as e:
+            last_error = e
+            logger.warning("File download attempt %s/3 failed: %s", attempt, e)
+            destination.unlink(missing_ok=True)
+            if attempt < 3:
+                await asyncio.sleep(attempt)
+    if config.BOT_API_URL:
+        official = make_official_bot()
+        try:
+            for attempt in range(1, 3):
+                try:
+                    await official.download(file_id, destination=destination)
+                    if destination.exists() and destination.stat().st_size > 0:
+                        logger.info("File downloaded via Telegram official API fallback.")
+                        return "official"
+                    raise RuntimeError("downloaded file is empty")
+                except Exception as e:
+                    last_error = e
+                    logger.warning("Official API download attempt %s/2 failed: %s", attempt, e)
+                    destination.unlink(missing_ok=True)
+                    if attempt < 2:
+                        await asyncio.sleep(1)
+        finally:
+            await official.session.close()
+    raise last_error or RuntimeError("file download failed")
+
+
 async def delete_messages_safe(bot, chat_id: int, msg_ids: list[int]) -> None:
     for mid in msg_ids:
         if mid:
