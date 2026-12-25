@@ -36,6 +36,9 @@ ALBUMS_COLLECTION = (
 BOT_API_URL = os.getenv("BOT_API_URL", "").strip().rstrip("/")
 BOT_API_IS_LOCAL = os.getenv("BOT_API_IS_LOCAL", "false").lower() == "true"
 BOT_API_TIMEOUT = _int_env("BOT_API_TIMEOUT", 600)
+# Set at startup by app.create_bot(): "local" or "cloud".
+# Cloud = api.telegram.org = 50 MB upload limit (Request Entity Too Large).
+BOT_API_MODE = "cloud"
 
 TRIM_LAST_SECONDS = float(os.getenv("TRIM_LAST_SECONDS", "4") or 4)  # MM environment only; custom never trims
 MAX_SCAN_PAGES = _int_env("MAX_SCAN_PAGES", 5)

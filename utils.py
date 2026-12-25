@@ -53,43 +53,71 @@ def make_official_bot():
     )
 
 
+_local_download_broken = False
+
+
+async def _try_download(bot, file_id: str, destination: Path, attempts: int, label: str):
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            await bot.download(file_id, destination=destination)
+            if destination.exists() and destination.stat().st_size > 0:
+                return None
+            raise RuntimeError("downloaded file is empty")
+        except Exception as e:
+            last_error = e
+            logger.warning("%s download attempt %s/%s failed: %s", label, attempt, attempts, e)
+            destination.unlink(missing_ok=True)
+            if attempt < attempts:
+                await asyncio.sleep(attempt)
+    return last_error
+
+
 async def download_telegram_file(bot, file_id: str, destination: Path) -> str:
     """Download with recheck: retry the configured (local) API server
     3 times with a fresh getFile each time; if that still fails and a
     local BOT_API_URL is set, fall back to Telegram official cloud API.
+    Once local /file/ is proven broken (404) and official works, later
+    downloads go official-first so the 404 warnings/delay stop.
     Returns 'local' or 'official'. Raises the last error if all fail."""
-    last_error: Exception | None = None
-    for attempt in range(1, 4):
-        try:
-            await bot.download(file_id, destination=destination)
-            if destination.exists() and destination.stat().st_size > 0:
-                return "local" if config.BOT_API_URL else "official"
-            raise RuntimeError("downloaded file is empty")
-        except Exception as e:
-            last_error = e
-            logger.warning("File download attempt %s/3 failed: %s", attempt, e)
-            destination.unlink(missing_ok=True)
-            if attempt < 3:
-                await asyncio.sleep(attempt)
-    if config.BOT_API_URL:
+    global _local_download_broken
+    if not config.BOT_API_URL:
+        error = await _try_download(bot, file_id, destination, 3, "Official API")
+        if error is None:
+            return "official"
+        raise error
+
+    if _local_download_broken:
         official = make_official_bot()
         try:
-            for attempt in range(1, 3):
-                try:
-                    await official.download(file_id, destination=destination)
-                    if destination.exists() and destination.stat().st_size > 0:
-                        logger.info("File downloaded via Telegram official API fallback.")
-                        return "official"
-                    raise RuntimeError("downloaded file is empty")
-                except Exception as e:
-                    last_error = e
-                    logger.warning("Official API download attempt %s/2 failed: %s", attempt, e)
-                    destination.unlink(missing_ok=True)
-                    if attempt < 2:
-                        await asyncio.sleep(1)
+            error = await _try_download(official, file_id, destination, 2, "Official API")
         finally:
             await official.session.close()
-    raise last_error or RuntimeError("file download failed")
+        if error is None:
+            return "official"
+        logger.warning("Official API failed; rechecking local API once.")
+        local_error = await _try_download(bot, file_id, destination, 1, "Local API")
+        if local_error is None:
+            _local_download_broken = False
+            return "local"
+        raise error
+
+    error = await _try_download(bot, file_id, destination, 3, "Local API")
+    if error is None:
+        return "local"
+    official = make_official_bot()
+    try:
+        official_error = await _try_download(official, file_id, destination, 2, "Official API")
+    finally:
+        await official.session.close()
+    if official_error is None:
+        _local_download_broken = True
+        logger.warning(
+            "Local API /file/ download is broken (%s); using Telegram "
+            "official API for downloads from now on.", error,
+        )
+        return "official"
+    raise official_error
 
 
 async def delete_messages_safe(bot, chat_id: int, msg_ids: list[int]) -> None:
@@ -163,6 +191,7 @@ def build_custom_record(
     source: str,
     channel_id: int,
     custom_thumb_msg_id: int,
+    thumb_file_id: str | None = None,
     message_ids: list[int],
     album_count: int,
     items: list[dict[str, Any]],
@@ -179,6 +208,7 @@ def build_custom_record(
         "channel_id": channel_id,
         "channel_main_thumb_msg_id": None,
         "channel_custom_thumb_msg_id": custom_thumb_msg_id,
+        "thumb_file_id": thumb_file_id,
         "channel_video_msg_id": message_ids[0] if message_ids else None,
         "channel_video_msg_ids": list(message_ids),
         "media_count": len(message_ids),

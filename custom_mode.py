@@ -444,25 +444,28 @@ async def _save_album(message: Message, bot: Bot, session: dict[str, Any]) -> No
         )
 
         if session.get("thumb_use_official"):
-            official = make_official_bot()
+            # Original file_id came through the main (local) bot, so try
+            # main bot first; official cloud API is only the fallback.
             try:
-                sent_thumb = await official.send_photo(
-                    chat_id=config.DB_CHANNEL_ID,
-                    photo=session["thumb_file_id"],
-                    caption=f"CUSTOM THUMB | {unique_id}",
-                )
-                logger.info("Original thumbnail uploaded via Telegram official API.")
-            except Exception as e:
-                logger.warning(
-                    "Official API thumbnail upload failed (%s); local API fallback.", e
-                )
                 sent_thumb = await bot.send_photo(
                     chat_id=config.DB_CHANNEL_ID,
                     photo=session["thumb_file_id"],
                     caption=f"CUSTOM THUMB | {unique_id}",
                 )
-            finally:
-                await official.session.close()
+                logger.info("Original thumbnail uploaded via main Bot API.")
+            except Exception as e:
+                logger.warning(
+                    "Main API thumbnail upload failed (%s); official API fallback.", e
+                )
+                official = make_official_bot()
+                try:
+                    sent_thumb = await official.send_photo(
+                        chat_id=config.DB_CHANNEL_ID,
+                        photo=session["thumb_file_id"],
+                        caption=f"CUSTOM THUMB | {unique_id}",
+                    )
+                finally:
+                    await official.session.close()
         else:
             sent_thumb = await bot.send_photo(
                 chat_id=config.DB_CHANNEL_ID,
@@ -499,6 +502,7 @@ async def _save_album(message: Message, bot: Bot, session: dict[str, Any]) -> No
             source=session["source"],
             channel_id=config.DB_CHANNEL_ID,
             custom_thumb_msg_id=sent_thumb.message_id,
+            thumb_file_id=(sent_thumb.photo[-1].file_id if sent_thumb.photo else session.get("thumb_file_id")),
             message_ids=message_ids,
             album_count=len(chunks),
             items=session["items"],

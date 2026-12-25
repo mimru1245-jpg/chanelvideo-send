@@ -191,28 +191,41 @@ async def start_http_server() -> web.AppRunner:
 async def create_bot() -> Bot:
     global bot_api_mode
     if config.BOT_API_URL:
-        local_bot = None
-        try:
-            server = TelegramAPIServer.from_base(
-                config.BOT_API_URL, is_local=config.BOT_API_IS_LOCAL
-            )
-            local_bot = Bot(
-                token=config.BOT_TOKEN,
-                session=CompatAiohttpSession(api=server, timeout=config.BOT_API_TIMEOUT),
-                default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-            )
-            me = await local_bot.get_me()
-            bot_api_mode = "local"
-            logger.info("Local Bot API: %s (@%s)", config.BOT_API_URL, me.username)
-            return local_bot
-        except Exception as e:
-            logger.warning("Local Bot API failed (%s); using cloud API.", e)
-            if local_bot is not None:
-                try:
-                    await local_bot.session.close()
-                except Exception:
-                    pass
+        last_error = None
+        for attempt in range(1, 4):  # local API server may cold-start
+            local_bot = None
+            try:
+                server = TelegramAPIServer.from_base(
+                    config.BOT_API_URL, is_local=config.BOT_API_IS_LOCAL
+                )
+                local_bot = Bot(
+                    token=config.BOT_TOKEN,
+                    session=CompatAiohttpSession(api=server, timeout=config.BOT_API_TIMEOUT),
+                    default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+                )
+                me = await local_bot.get_me()
+                bot_api_mode = "local"
+                config.BOT_API_MODE = "local"
+                logger.info("Local Bot API: %s (@%s) - big file upload OK",
+                            config.BOT_API_URL, me.username)
+                return local_bot
+            except Exception as e:
+                last_error = e
+                logger.warning("Local Bot API try %s/3 failed: %s", attempt, e)
+                if local_bot is not None:
+                    try:
+                        await local_bot.session.close()
+                    except Exception:
+                        pass
+                await asyncio.sleep(3)
+        # Do NOT silently pretend: cloud mode means 50 MB upload limit.
+        logger.error(
+            "LOCAL BOT API FAILED (%s) - falling back to cloud "
+            "api.telegram.org. Files over 50 MB WILL fail with "
+            "'Request Entity Too Large'. Fix BOT_API_URL / local "
+            "telegram-bot-api service, then restart.", last_error)
     bot_api_mode = "cloud"
+    config.BOT_API_MODE = "cloud"
     logger.info("Using Telegram Cloud Bot API (50 MB upload limit).")
     return Bot(
         token=config.BOT_TOKEN,

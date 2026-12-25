@@ -211,7 +211,7 @@ def censor_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="✅ Use Censored", callback_data="api_censor:use"),
-            InlineKeyboardButton(text="❌ Send Original", callback_data="api_censor:reject"),
+            InlineKeyboardButton(text="📥 Send Original", callback_data="api_censor:reject"),
         ],
         [InlineKeyboardButton(text="🚫 Cancel", callback_data="api_cancel")],
     ])
@@ -524,10 +524,38 @@ async def cb_censor_reject(callback: CallbackQuery, bot: Bot):
     if not state.is_admin(uid) or not wf or wf.get("stage") != "awaiting_censor_confirm":
         await callback.answer("No pending thumbnail.")
         return
-    await callback.answer("Send your own thumbnail...")
+    await callback.answer("Original thumbnail pathacchi...")
     await delete_messages_safe(bot, wf["chat_id"], wf["cleanup_msg_ids"])
+    # Send the ORIGINAL thumbnail to the admin (document = full quality)
+    # so they can edit it and send it back as the custom thumbnail.
+    thumb_url = (wf.get("item") or {}).get("thumbnail", "")
+    sent_original = False
+    if thumb_url:
+        tmp_dir = make_temp_dir("tg_orig_send_")
+        try:
+            orig_path = tmp_dir / "original_thumbnail.jpg"
+            await download_file(thumb_url, orig_path, timeout=30.0)
+            await callback.message.answer_document(
+                document=FSInputFile(orig_path),
+                caption="📥 <b>Original thumbnail</b> — edit kore abar photo hishebe pathao.",
+            )
+            sent_original = True
+        except Exception as e:
+            logger.warning("Send Original failed: %s", e)
+            try:
+                await callback.message.answer_photo(
+                    photo=thumb_url,
+                    caption="📥 <b>Original thumbnail</b> — edit kore abar photo hishebe pathao.",
+                )
+                sent_original = True
+            except Exception as e2:
+                logger.warning("Send Original photo fallback failed: %s", e2)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
     prompt = await callback.message.answer(
-        "📸 <b>Nijer custom thumbnail photo pathao (required).</b>",
+        ("✏️ Original upore pathano holo. Edit kore <b>edited photo</b> pathao (required)."
+         if sent_original else
+         "⚠️ Original thumbnail pathano gelo na. Nijer custom thumbnail photo pathao (required)."),
         reply_markup=cancel_keyboard(),
     )
     wf["stage"] = "awaiting_custom_thumb"
@@ -710,6 +738,17 @@ async def process_job(bot: Bot, wf: dict[str, Any]) -> None:
         )
         uploaded_ids.append(sent_custom.message_id)
 
+        if isinstance(video_input, FSInputFile):
+            size_mb = Path(video_input.path).stat().st_size / 1048576
+            if size_mb > 50 and config.BOT_API_MODE != "local":
+                raise RuntimeError(
+                    f"Video {size_mb:.0f} MB but bot is in CLOUD mode "
+                    "(api.telegram.org 50 MB limit = Request Entity Too "
+                    "Large). Local Bot API is not connected - check "
+                    "BOT_API_URL and the telegram-bot-api service, "
+                    "then restart the bot.")
+            logger.info("Uploading video %.1f MB via %s Bot API",
+                        size_mb, config.BOT_API_MODE)
         await progress(90, "Uploading video...", force=True)
         kwargs: dict[str, Any] = {
             "chat_id": config.DB_CHANNEL_ID, "video": video_input,
@@ -733,6 +772,7 @@ async def process_job(bot: Bot, wf: dict[str, Any]) -> None:
             "channel_id": config.DB_CHANNEL_ID,
             "channel_main_thumb_msg_id": main_thumb_id,
             "channel_custom_thumb_msg_id": sent_custom.message_id,
+            "thumb_file_id": (sent_custom.photo[-1].file_id if sent_custom.photo else wf.get("custom_thumb_file_id")),
             "channel_video_msg_id": sent_video.message_id,
             "channel_video_msg_ids": [sent_video.message_id],
             "media_count": 1,
