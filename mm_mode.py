@@ -7,6 +7,7 @@ conflict with custom_mode.py. This is the original app bot behavior.
 import asyncio
 import hashlib
 import logging
+import secrets
 import shutil
 import time
 from datetime import datetime, timezone
@@ -31,6 +32,8 @@ import config
 import db
 import state
 from censor import censor_image_file
+from watermark import is_enabled as watermark_enabled
+from watermark import render_watermark
 from utils import (
     candidate_ids,
     delete_messages_safe,
@@ -54,6 +57,8 @@ busy_users: set[int] = set()
 job_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
 queued_slugs: set[str] = set()
 queue_stats: dict[str, int] = {"done": 0, "failed": 0, "total": 0}
+# Preview approvals waiting in process_job: token -> (event, result)
+pending_previews: dict[str, tuple[asyncio.Event, dict[str, Any]]] = {}
 
 
 def clear_workflow(user_id: int) -> None:
@@ -439,6 +444,8 @@ async def cb_approve(callback: CallbackQuery):
     busy_users.add(uid)
     try:
         await callback.answer("Censoring thumbnail...")
+        censor_status = await callback.message.answer(
+            "🖌 <b>Thumbnail censoring...</b> ▓▓░░░ wait koro.")
         item = item_cache.get(vid) if vid else None
         if not item:
             await callback.message.answer("Item expired. Use /resume or /page.")
@@ -467,6 +474,12 @@ async def cb_approve(callback: CallbackQuery):
             logger.warning("Auto-censor failed for %s (%s); manual fallback.", vid, e)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+            try:
+                await censor_status.edit_text(
+                    "✅ <b>Censor done</b>" if censored_msg
+                    else "⚠️ Auto-censor hoy nai — manual thumbnail lagbe.")
+            except Exception:
+                pass
 
         base = {
             "item": item, "home_id": vid, "page_hint": page_hint_cache.get(vid),
@@ -643,6 +656,23 @@ async def handle_text(message: Message, bot: Bot):
     await handle_direct_slug(message, text)
 
 
+@router.callback_query(F.data.startswith("mm_preview:"))
+async def cb_mm_preview(callback: CallbackQuery, bot: Bot):
+    if not state.is_admin(callback.from_user.id):
+        await callback.answer("Unauthorized.", show_alert=True)
+        return
+    _, action, tok = callback.data.split(":", 2)
+    pending = pending_previews.get(tok)
+    if not pending:
+        await callback.answer("Preview expired.")
+        return
+    event, result = pending
+    result["approved"] = action == "approve"
+    event.set()
+    await callback.answer(
+        "Channel-e pathacchi..." if result["approved"] else "Batil holo.")
+
+
 # ---------------------------------------------------------------------------
 # Background queue worker
 # ---------------------------------------------------------------------------
@@ -713,14 +743,54 @@ async def process_job(bot: Bot, wf: dict[str, Any]) -> None:
                 dl_progress=dl_progress,
                 stage_cb=lambda pct, txt: progress(pct, txt, force=True),
             )
+            if watermark_enabled():
+                wm_path = tmp_dir / "watermarked.mp4"
+                await render_watermark(
+                    Path(video_path), wm_path,
+                    progress_cb=lambda pct: progress(
+                        65 + int(pct * 0.15),
+                        f"Watermark rendering... {pct}%"))
+                video_path = wm_path
             video_input: FSInputFile | str = FSInputFile(video_path)
         except Exception as e:
             logger.warning("Download failed (%s); falling back to URL.", e)
             video_input = detail["mp4"]
 
+        # Preview to admin; channel upload only after approve.
+        tok = secrets.token_hex(4)
+        event = asyncio.Event()
+        result: dict[str, Any] = {"approved": False}
+        pending_previews[tok] = (event, result)
+        try:
+            await progress(84, "Preview pathano holo — approve koro...", force=True)
+            await bot.send_video(
+                chat_id=chat_id, video=video_input,
+                caption=(
+                    f"👀 <b>Preview</b> — {esc(title_custom)}\n"
+                    f"Duration: {esc(duration)}\n\n"
+                    "Thik thakle channel-e pathao:"),
+                supports_streaming=True,
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text="✅ Channel-e pathao",
+                        callback_data=f"mm_preview:approve:{tok}"),
+                    InlineKeyboardButton(
+                        text="🚫 Batil",
+                        callback_data=f"mm_preview:cancel:{tok}"),
+                ]]),
+            )
+            try:
+                await asyncio.wait_for(event.wait(), timeout=3600)
+            except asyncio.TimeoutError:
+                raise RuntimeError("Preview approve hoy nai (1 hour) — batil.")
+            if not result["approved"]:
+                raise RuntimeError("Preview theke batil kora hoyeche — channel-e jay nai.")
+        finally:
+            pending_previews.pop(tok, None)
+
         if not config.DB_CHANNEL_ID:
             raise RuntimeError("No DB_CHANNEL_ID configured")
-        await progress(82, "Uploading thumbnails...", force=True)
+        await progress(86, "Uploading thumbnails...", force=True)
         unique_id = await db.generate_unique_id(7)
         seq_id = await db.next_seq_id()
 

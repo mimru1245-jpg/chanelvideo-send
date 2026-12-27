@@ -111,3 +111,21 @@ official rejects the file_id). A persistent 404 on
 file (wrong service URL, multiple replicas, or no volume) — check
 `BOT_API_URL` points at the telegram-bot-api service and
 `BOT_API_IS_LOCAL=false` for separate Railway services.
+
+## Watermark + ZIP (2026-12-28)
+- `watermark.json`: two ad texts, separate px sizes, color, opacity,
+  position (left-middle/left-bottom/...), pixel margins, show_seconds.
+  Set text1/text2 before deploying (placeholder text = watermark skipped).
+  Timing: <60s video shows once at halfway; longer shows every 30s for 3s.
+  Applies to every video in /custom and /mm. Quality: same resolution/FPS,
+  crf 18, audio copied.
+- /custom accepts a .zip document: unzips and takes video/photo/audio
+  inside (nested folders too) as custom items.
+- Live status messages: receiving, censoring (bar+seconds), watermark
+  rendering %, album sending.
+- Watermark selection: after headline in /custom, choose all videos /
+  all photos / both / first N media / none. Photo watermark uses the
+  same watermark.json text/size/color/position, always visible.
+- Preview before channel: /custom and /mm both send a preview with
+  Approve/Cancel; nothing uploads or saves until Approve. In /mm the
+  queue waits while a preview is pending (1 hour timeout = cancel).

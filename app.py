@@ -14,6 +14,8 @@ import sys
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import ErrorEvent
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
@@ -246,6 +248,21 @@ async def main() -> None:
     bot = await create_bot()
 
     dp = Dispatcher()
+
+    @dp.errors()
+    async def ignore_stale_callbacks(event: ErrorEvent):
+        # Old button taps after a restart: 'query is too old' and
+        # 'message is not modified' are harmless - log one line, no traceback.
+        exc = event.exception
+        if isinstance(exc, TelegramBadRequest) and (
+            "query is too old" in str(exc)
+            or "message is not modified" in str(exc)
+        ):
+            logger.info("Ignored stale callback: %s", exc)
+            return True
+        logger.exception("Unhandled error: %s", exc)
+        return True
+
     dp.include_router(router)          # root environment commands first
     dp.include_router(custom_mode.router)
     dp.include_router(mm_mode.router)
