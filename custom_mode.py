@@ -358,10 +358,8 @@ async def handle_text(message: Message, bot: Bot):
             await message.answer("✏️ Headline text pathao.")
             return
         session["headline"] = text
-        if watermark_enabled():
-            await _ask_watermark_selection(message, session)
-        else:
-            await _prepare_and_preview(message, bot, session, set())
+        # Always ask, even for a single video/photo.
+        await _ask_watermark_selection(message, session)
         return
     if stage == "wm_select":
         await message.answer("Button theke select koro watermark kothay lagbe.")
@@ -428,6 +426,7 @@ async def _handle_thumbnail(
         session["thumb_use_official"] = False
         session["stage"] = "censor_review"
         session["cleanup_msg_ids"] = [preview.message_id]
+        session["preview_msg_id"] = preview.message_id
     except Exception as e:
         ticker.cancel()
         logger.warning("Thumbnail censor failed after rechecks: %s", e)
@@ -581,8 +580,11 @@ async def _ask_watermark_selection(message: Message, session: dict[str, Any]) ->
         text="🔢 Prothom koytate (number dibo)", callback_data="wm_select:first_n")])
     rows.append([InlineKeyboardButton(
         text="❌ Kono tai na", callback_data="wm_select:none")])
+    warn = "" if watermark_enabled() else (
+        "\n⚠️ <b>watermark.json-e text1/text2 ekhono placeholder</b> — "
+        "text na bosale watermark lagbe na, preview asbe.")
     prompt = await message.answer(
-        f"{_summary(session)}\n\n💧 <b>Watermark kothay lagbe?</b> Select koro:",
+        f"{_summary(session)}\n\n💧 <b>Watermark kothay lagbe?</b> Select koro:{warn}",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     session["cleanup_msg_ids"] = [prompt.message_id]
 
@@ -632,6 +634,13 @@ async def _prepare_and_preview(message: Message, bot: Bot,
         f"⏳ <b>{esc(headline)}</b>\nPrepare hocche...")
     session["progress_msg_id"] = progress.message_id
     try:
+        if selected and not watermark_enabled():
+            await progress.edit_text(
+                f"⚠️ <b>{esc(headline)}</b>\n"
+                "watermark.json-e text1/text2 placeholder, tai watermark "
+                "laglo na. Text bosiye redeploy koro.")
+            await asyncio.sleep(2)
+            selected = set()
         todo = [(n, session["items"][n]) for n in sorted(selected)
                 if not session["items"][n].get("watermarked")]
         if todo:
@@ -731,6 +740,8 @@ async def cb_custom_preview(callback: CallbackQuery, bot: Bot):
     action = callback.data.split(":", 1)[1]
     if action == "cancel":
         await callback.answer("Batil holo.")
+        await delete_messages_safe(bot, callback.message.chat.id,
+                                   [callback.message.message_id])
         for d in session.get("temp_dirs", []):
             shutil.rmtree(d, ignore_errors=True)
         sessions[uid] = _new_session()
@@ -739,6 +750,9 @@ async def cb_custom_preview(callback: CallbackQuery, bot: Bot):
             "Notun album-er jonno media pathao, or /mm.")
         return
     await callback.answer("Channel-e pathacchi...")
+    # Preview/confirmation message chat theke delete kore dao.
+    await delete_messages_safe(bot, callback.message.chat.id,
+                               [callback.message.message_id])
     await _upload_album(bot, session, uid)
 
 
@@ -834,6 +848,14 @@ async def _upload_album(bot: Bot, session: dict[str, Any], uid: int) -> None:
         for d in session.get("temp_dirs", []):
             shutil.rmtree(d, ignore_errors=True)
         sessions[uid] = _new_session()
+        # Notun confirmation message (edit na, jate chokhe pore).
+        await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"✅ <b>Channel-e send hoyeche!</b>\n"
+                f"<b>{esc(headline)}</b>\n"
+                f"Saved #{seq_id} (<code>{unique_id}</code>) — "
+                f"{len(message_ids)} item, {len(chunks)} album."))
         await edit_progress(
             f"✅ <b>Saved #{seq_id}</b> (<code>{unique_id}</code>)\n"
             f"<b>{esc(headline)}</b>\n"

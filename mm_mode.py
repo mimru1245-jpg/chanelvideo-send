@@ -588,6 +588,47 @@ async def cb_cancel(callback: CallbackQuery, bot: Bot):
         await delete_messages_safe(bot, wf["chat_id"], wf["cleanup_msg_ids"])
 
 
+async def _enqueue_job(message_or_chat_id, bot: Bot, wf: dict, uid: int) -> None:
+    user_workflow.pop(uid, None)
+    await delete_messages_safe(
+        bot, wf["chat_id"], wf["cleanup_msg_ids"] + [wf["preview_msg_id"]])
+    queued_slugs.add(wf["home_id"])
+    queue_stats["total"] += 1
+    status_msg = await bot.send_message(
+        chat_id=wf["chat_id"],
+        text=(
+            f"📥 <b>Queued (#{job_queue.qsize() + 1}):</b> {esc(wf['title_custom'])}\n"
+            f"<code>[{make_bar(0)}] 0%</code> — Waiting...\n{queue_header()}"
+        ),
+    )
+    wf["status_msg_id"] = status_msg.message_id
+    await job_queue.put(wf)
+    if wf.get("page_hint") is not None:
+        await db.update_state(video_id=wf["home_id"], page_hint=wf["page_hint"])
+        stepped = await step_from_video_id(wf["home_id"], "next", wf["page_hint"])
+        if stepped:
+            page, idx, videos, max_page = stepped
+            await show_preview(message_or_chat_id, videos[idx], page, idx,
+                               len(videos), max_page)
+            return
+    await bot.send_message(
+        chat_id=wf["chat_id"],
+        text="Queued! /page, /resume, or arekta slug pathao.")
+
+
+@router.callback_query(F.data.startswith("mm_wm:"))
+async def cb_mm_wm(callback: CallbackQuery, bot: Bot):
+    uid = callback.from_user.id
+    wf = user_workflow.get(uid)
+    if not state.is_admin(uid) or not wf or wf.get("stage") != "awaiting_wm_choice":
+        await callback.answer("No pending video.")
+        return
+    wf["watermark"] = callback.data.split(":", 1)[1] == "yes"
+    await callback.answer(
+        "Watermark hobe!" if wf["watermark"] else "Watermark chara jabe.")
+    await _enqueue_job(callback.message, bot, wf, uid)
+
+
 # ---------------------------------------------------------------------------
 # Workflow inputs (mode-filtered, so custom_mode never sees these)
 # ---------------------------------------------------------------------------
@@ -623,35 +664,23 @@ async def handle_text(message: Message, bot: Bot):
             warn = await message.answer("📸 Age <b>photo</b> pathao (custom thumbnail).")
             wf["cleanup_msg_ids"] += [message.message_id, warn.message_id]
             return
+        if stage == "awaiting_wm_choice":
+            warn = await message.answer("💧 Watermark button theke select koro.")
+            wf["cleanup_msg_ids"] += [message.message_id, warn.message_id]
+            return
         if stage == "awaiting_custom_title":
             wf["title_custom"] = text
-            user_workflow.pop(uid, None)
-            await delete_messages_safe(
-                bot, wf["chat_id"],
-                wf["cleanup_msg_ids"] + [message.message_id, wf["preview_msg_id"]],
+            wf["stage"] = "awaiting_wm_choice"
+            prompt = await message.answer(
+                "💧 <b>Ei video-te watermark lagbe?</b>",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="💧 Ha, watermark dao",
+                                         callback_data="mm_wm:yes"),
+                    InlineKeyboardButton(text="❌ Na, watermark chara",
+                                         callback_data="mm_wm:no"),
+                ]]),
             )
-            queued_slugs.add(wf["home_id"])
-            queue_stats["total"] += 1
-            status_msg = await bot.send_message(
-                chat_id=wf["chat_id"],
-                text=(
-                    f"📥 <b>Queued (#{job_queue.qsize() + 1}):</b> {esc(text)}\n"
-                    f"<code>[{make_bar(0)}] 0%</code> — Waiting...\n{queue_header()}"
-                ),
-            )
-            wf["status_msg_id"] = status_msg.message_id
-            await job_queue.put(wf)
-            if wf["page_hint"] is not None:
-                await db.update_state(video_id=wf["home_id"], page_hint=wf["page_hint"])
-                stepped = await step_from_video_id(wf["home_id"], "next", wf["page_hint"])
-                if stepped:
-                    page, idx, videos, max_page = stepped
-                    await show_preview(message, videos[idx], page, idx, len(videos), max_page)
-                    return
-            await bot.send_message(
-                chat_id=wf["chat_id"],
-                text="Queued! /page, /resume, or arekta slug pathao.",
-            )
+            wf["cleanup_msg_ids"] += [message.message_id, prompt.message_id]
             return
     await handle_direct_slug(message, text)
 
@@ -743,7 +772,7 @@ async def process_job(bot: Bot, wf: dict[str, Any]) -> None:
                 dl_progress=dl_progress,
                 stage_cb=lambda pct, txt: progress(pct, txt, force=True),
             )
-            if watermark_enabled():
+            if wf.get("watermark", True) and watermark_enabled():
                 wm_path = tmp_dir / "watermarked.mp4"
                 await render_watermark(
                     Path(video_path), wm_path,
@@ -763,7 +792,7 @@ async def process_job(bot: Bot, wf: dict[str, Any]) -> None:
         pending_previews[tok] = (event, result)
         try:
             await progress(84, "Preview pathano holo — approve koro...", force=True)
-            await bot.send_video(
+            preview_msg = await bot.send_video(
                 chat_id=chat_id, video=video_input,
                 caption=(
                     f"👀 <b>Preview</b> — {esc(title_custom)}\n"
@@ -782,7 +811,10 @@ async def process_job(bot: Bot, wf: dict[str, Any]) -> None:
             try:
                 await asyncio.wait_for(event.wait(), timeout=3600)
             except asyncio.TimeoutError:
+                await delete_messages_safe(bot, chat_id, [preview_msg.message_id])
                 raise RuntimeError("Preview approve hoy nai (1 hour) — batil.")
+            # Preview/confirmation message chat theke delete kore dao.
+            await delete_messages_safe(bot, chat_id, [preview_msg.message_id])
             if not result["approved"]:
                 raise RuntimeError("Preview theke batil kora hoyeche — channel-e jay nai.")
         finally:
@@ -856,6 +888,12 @@ async def process_job(bot: Bot, wf: dict[str, Any]) -> None:
         })
         uploaded_ids = []  # saved: keep channel posts
         queue_stats["done"] += 1
+        await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"✅ <b>Channel-e send hoyeche!</b>\n"
+                f"<b>{esc(title_custom)}</b>\n"
+                f"Saved #{seq_id} (<code>{unique_id}</code>)"))
         queued_slugs.discard(home_id)
         try:
             await bot.edit_message_text(
