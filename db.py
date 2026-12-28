@@ -114,6 +114,18 @@ async def update_state(video_id: str | None = None, page_hint: int | None = None
         await db["state"].update_one({"_id": "bot_state"}, {"$set": updates}, upsert=True)
 
 
+async def get_setting(key: str, default=None):
+    doc = await db["settings"].find_one({"_id": "bot_settings"})
+    return (doc or {}).get(key, default)
+
+
+async def set_setting(key: str, value) -> None:
+    await db["settings"].update_one(
+        {"_id": "bot_settings"},
+        {"$set": {key: value, "updated_at": datetime.now(timezone.utc)}},
+        upsert=True)
+
+
 async def is_slug_saved(slug: str) -> bool:
     return await db[config.VIDEOS_COLLECTION].find_one({"slug": str(slug)}, {"_id": 1}) is not None
 

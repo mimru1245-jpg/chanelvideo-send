@@ -33,8 +33,9 @@ import mm_mode
 import config
 import custom_mode
 import db
+import local_api
 import state
-from utils import cleanup_old_temp_dirs, esc
+from utils import cleanup_old_temp_dirs, delete_messages_safe, esc
 
 logging.basicConfig(
     level=config.LOG_LEVEL,
@@ -47,6 +48,7 @@ logging.basicConfig(
 logger = logging.getLogger("root")
 router = Router(name="root")
 bot_api_mode = "cloud"
+local_failure_error: str | None = None
 
 
 class CompatAiohttpSession(AiohttpSession):
@@ -76,13 +78,13 @@ def mode_keyboard() -> InlineKeyboardMarkup:
 
 
 async def show_menu(message: Message) -> None:
-    mode = state.get_mode(message.from_user.id) or "none — /mm or /custom dao"
+    mode = state.get_mode(message.from_user.id) or "none — send /mm or /custom"
     await message.answer(
         "<b>Channel Video Send Bot</b>\n"
         f"Current environment: <b>{esc(mode)}</b>\n\n"
-        "🌐 <b>/mm</b> — ager app bot: preview / approve / queue\n"
+        "🌐 <b>/mm</b> — API videos: preview / approve / queue\n"
         "🖼️ <b>/custom</b> — album or single media → done → album → thumbnail → headline\n"
-        "<b>/cancel</b> — current kaj batil\n\n"
+        "<b>/cancel</b> — cancel current work\n\n"
         f"Bot API: <code>{esc(bot_api_mode)}</code>",
         reply_markup=mode_keyboard(),
     )
@@ -115,19 +117,36 @@ async def cmd_custom(message: Message):
 
 
 @router.message(Command("cancel"))
-async def cmd_cancel(message: Message):
+async def cmd_cancel(message: Message, bot: Bot):
     if not state.is_admin(message.from_user.id):
         return
     uid = message.from_user.id
     mode = state.get_mode(uid)
+    # Clean the chat: remove tracked flow messages + this command.
+    ids = [message.message_id]
+    wf = mm_mode.user_workflow.get(uid)
+    if wf:
+        ids += list(wf.get("cleanup_msg_ids") or [])
+        if wf.get("preview_msg_id"):
+            ids.append(wf["preview_msg_id"])
+    session = custom_mode.sessions.get(uid)
+    if session:
+        ids += list(session.get("flow_msg_ids") or [])
+        ids += list(session.get("cleanup_msg_ids") or [])
+        for key in ("status_msg_id", "progress_msg_id", "preview_msg_id"):
+            if session.get(key):
+                ids.append(session[key])
+        custom_mode.cleanup_session_files(session)
     mm_mode.clear_workflow(uid)
     custom_mode.clear_session(uid)
+    await delete_messages_safe(bot, message.chat.id, ids)
     if mode == "custom":
         # stay in custom mode with a fresh empty session
         custom_mode.sessions[uid] = custom_mode._new_session()
-        await message.answer("Batil holo. Notun album-er jonno media pathao, or /mm.")
+        await message.answer(
+            "🚫 Cancelled. Send media for a new album, or /mm.")
     else:
-        await message.answer("Batil holo.")
+        await message.answer("🚫 Cancelled.")
 
 
 @router.callback_query(F.data.startswith("mode:"))
@@ -191,7 +210,7 @@ async def start_http_server() -> web.AppRunner:
 
 
 async def create_bot() -> Bot:
-    global bot_api_mode
+    global bot_api_mode, local_failure_error
     if config.BOT_API_URL:
         last_error = None
         for attempt in range(1, 4):  # local API server may cold-start
@@ -220,6 +239,7 @@ async def create_bot() -> Bot:
                     except Exception:
                         pass
                 await asyncio.sleep(3)
+        local_failure_error = str(last_error)
         # Do NOT silently pretend: cloud mode means 50 MB upload limit.
         logger.error(
             "LOCAL BOT API FAILED (%s) - falling back to cloud "
@@ -244,6 +264,11 @@ async def main() -> None:
         logger.warning("API_BASE_URL not set: /mm environment will fail, /custom works.")
     cleanup_old_temp_dirs()
     await db.init_mongo()
+    saved_url = await db.get_setting("bot_api_url")
+    if saved_url:
+        # URL saved from chat overrides env BOT_API_URL.
+        config.BOT_API_URL = str(saved_url).rstrip("/")
+        logger.info("Using local server URL saved in database.")
     http_runner = await start_http_server()
     bot = await create_bot()
 
@@ -264,9 +289,30 @@ async def main() -> None:
         return True
 
     dp.include_router(router)          # root environment commands first
+    dp.include_router(local_api.router)  # pasted local-server URL replies
     dp.include_router(custom_mode.router)
     dp.include_router(mm_mode.router)
     worker = asyncio.create_task(mm_mode.queue_worker(bot))
+
+    async def startup_notices() -> None:
+        await asyncio.sleep(2)
+        if await db.get_setting("pending_local_confirm"):
+            await db.set_setting("pending_local_confirm", False)
+            if bot_api_mode == "local":
+                for admin_id in config.ADMIN_IDS:
+                    try:
+                        await bot.send_message(
+                            admin_id,
+                            "✅ Local server connected: api=local\n"
+                            f"<code>{esc(config.BOT_API_URL)}</code>")
+                    except Exception:
+                        pass
+                return
+        if local_failure_error:
+            await local_api.notify_failure(
+                bot, local_failure_error, force=True)
+
+    notice_task = asyncio.create_task(startup_notices())
 
     logger.info(
         "Bot starting (api=%s, admins=%s, channel=%s)...",
@@ -275,6 +321,7 @@ async def main() -> None:
     try:
         await dp.start_polling(bot)
     finally:
+        notice_task.cancel()
         worker.cancel()
         try:
             await worker

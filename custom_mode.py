@@ -43,8 +43,7 @@ import config
 import db
 import state
 from censor import censor_image_file
-from watermark import is_enabled as watermark_enabled
-from watermark import probe_duration, render_photo_watermark, render_watermark
+import local_api
 from utils import (
     build_custom_record,
     chunk_media_items,
@@ -55,6 +54,7 @@ from utils import (
     format_duration,
     make_temp_dir,
     media_type_counts,
+    probe_duration,
 )
 
 logger = logging.getLogger("custom_mode")
@@ -81,24 +81,42 @@ def _new_session() -> dict[str, Any]:
         "status_msg_id": None,
         "last_status_edit": 0.0,
         "cleanup_msg_ids": [],
+        "flow_msg_ids": [],   # every chat message of this flow, cleaned at end
+        "chat_id": None,
         "temp_dirs": [],
     }
+
+
+def _track(session: dict[str, Any], *msg_ids) -> None:
+    for mid in msg_ids:
+        if mid and mid not in session["flow_msg_ids"]:
+            session["flow_msg_ids"].append(mid)
+
+
+def cleanup_session_files(session: dict[str, Any]) -> None:
+    for d in session.get("temp_dirs", []):
+        shutil.rmtree(d, ignore_errors=True)
+    session["temp_dirs"] = []
 
 
 async def activate(message: Message, user_id: int | None = None) -> None:
     """Called by root /custom command."""
     uid = user_id or message.from_user.id
     state.set_mode(uid, "custom")
-    sessions[uid] = _new_session()
-    await message.answer(
+    session = _new_session()
+    session["chat_id"] = message.chat.id
+    sessions[uid] = session
+    prompt = await message.answer(
         "🖼️ <b>CUSTOM environment ON</b>\n\n"
-        "Ekhon <b>album</b> pathao, or <b>single video / photo / audio</b> pathao — jotogula iccha.\n"
-        "Album thakle album-i thakbe, single thakle bot album baniye nibe. Kichu miss hobe na.\n"
-        "Kono trim hobe na.\n\n"
-        "Sob pathano sesh hole likho: <b>done</b> (or /done)\n"
-        "Tarpor thumbnail chaibo → auto-censor → headline → DB save.\n"
-        "/cancel — batil, /mm — MM environment"
+        "Send an <b>album</b>, or <b>single video / photo / audio</b> — as many as you like. "
+        "You can also send a <b>ZIP</b> file; I will unzip and cache its files.\n"
+        "Albums stay albums, singles become album(s). Nothing is missed. "
+        "No trimming.\n\n"
+        "When everything is sent, write: <b>done</b> (or /done)\n"
+        "Then: thumbnail → auto-censor → headline → preview → channel + DB save.\n"
+        "/cancel — cancel, /mm — MM environment"
     )
+    _track(session, message.message_id, prompt.message_id)
 
 
 def _extract_item(message: Message) -> dict[str, Any] | None:
@@ -180,6 +198,7 @@ async def _handle_zip(message: Message, bot: Bot, session: dict[str, Any]) -> No
     """ZIP upload: unzip, take video/photo/audio inside (nested folders
     too, filename order) as custom items."""
     doc = message.document
+    _track(session, message.message_id)
     status, task = await _ticker(message, lambda s: (
         f"📥 <b>ZIP receiving...</b> {_bar(min(90, s * 10))} {s}s\n"
         f"<code>{esc(doc.file_name or 'archive.zip')}</code>"))
@@ -232,33 +251,39 @@ async def _handle_zip(message: Message, bot: Bot, session: dict[str, Any]) -> No
         await status.edit_text(
             f"✅ <b>ZIP done:</b> {added} item added"
             + (f", {skipped} file skipped" if skipped else "")
-            + f"\n\n{_summary(session)}\n\nAro pathao, sesh hole <b>done</b> likho.")
+            + f"\n\n{_summary(session)}\n\nSend more, or write <b>done</b> when finished.")
         session["status_msg_id"] = status.message_id
         session["last_status_edit"] = time.monotonic()
+        _track(session, status.message_id)
     except Exception as e:
         task.cancel()
         logger.warning("ZIP handle failed: %s", e)
         try:
             await status.edit_text(
-                f"❌ <b>ZIP fail:</b> <code>{esc(str(e)[:200])}</code>\n"
-                "Boro ZIP hole Local Bot API lagbe. Abar try koro or /cancel.")
+                f"❌ <b>ZIP failed:</b> <code>{esc(str(e)[:200])}</code>\n"
+                "A large ZIP needs the local Bot API server. Try again or /cancel.")
+            await local_api.maybe_notify_failure(bot, e)
         except TelegramAPIError:
             pass
 
 
 async def _finish_collecting(message: Message, session: dict[str, Any]) -> None:
+    _track(session, message.message_id)
     if not session["items"]:
-        await message.answer("Age kichu video/photo/audio pathao, tarpor <b>done</b> likho.")
+        warn = await message.answer(
+            "Send some video/photo/audio first, then write <b>done</b>.")
+        _track(session, warn.message_id)
         return
     session["chunks"] = chunk_media_items(session["items"])
     session["stage"] = "thumbnail"
     prompt = await message.answer(
         f"{_summary(session)}\n\n"
-        "📸 Ekhon <b>thumbnail photo</b> pathao.\n"
-        "Ami censor.py diye check kore sada box diye censor kore preview dekhabo.",
+        "📸 Now send a <b>thumbnail photo</b>.\n"
+        "I will check it with the censor model and show a censored preview.",
         reply_markup=_cancel_keyboard(),
     )
     session["cleanup_msg_ids"] = [prompt.message_id]
+    _track(session, prompt.message_id)
 
 
 # ---------------------------------------------------------------------------
@@ -270,7 +295,7 @@ async def cmd_done(message: Message):
     if not state.is_admin(uid):
         return
     if state.get_mode(uid) != "custom" or uid not in sessions:
-        await message.answer("Age <b>/custom</b> diye custom environment ON koro.")
+        await message.answer("Turn on the custom environment first with <b>/custom</b>.")
         return
     session = sessions[uid]
     if session["stage"] == "collecting":
@@ -286,15 +311,20 @@ async def handle_media(message: Message, bot: Bot):
     if not state.is_admin(uid):
         return
     session = sessions.setdefault(uid, _new_session())
+    session["chat_id"] = message.chat.id
+    _track(session, message.message_id)
 
     if session["stage"] == "thumbnail":
         if message.photo:
             await _handle_thumbnail(message, bot, session)
         else:
-            await message.answer("📸 Ekhon sudhu <b>thumbnail photo</b> pathao.")
+            warn = await message.answer("📸 Send only a <b>thumbnail photo</b> now.")
+            _track(session, warn.message_id)
         return
     if session["stage"] != "collecting":
-        await message.answer("Ekhon media neya jabe na — current step sesh koro or /cancel.")
+        warn = await message.answer(
+            "Media cannot be added now — finish the current step or /cancel.")
+        _track(session, warn.message_id)
         return
 
     if (message.document and (message.document.file_name or "")
@@ -307,7 +337,8 @@ async def handle_media(message: Message, bot: Bot):
     if item["file_unique_id"] in session["seen"]:
         return  # duplicate forward, silently skip
     if len(session["items"]) >= config.CUSTOM_MAX_ITEMS:
-        await message.answer(f"Max {config.CUSTOM_MAX_ITEMS} item. <b>done</b> likho.")
+        warn = await message.answer(f"Max {config.CUSTOM_MAX_ITEMS} items. Write <b>done</b>.")
+        _track(session, warn.message_id)
         return
     session["seen"].add(item["file_unique_id"])
     session["items"].append(item)
@@ -315,10 +346,11 @@ async def handle_media(message: Message, bot: Bot):
     # One editable status message instead of a reply per item.
     now = time.monotonic()
     text = (f"📥 <b>Received</b> — {esc(item['type'])}\n{_summary(session)}"
-            "\n\nAro pathao, sesh hole <b>done</b> likho.")
+            "\n\nSend more, or write <b>done</b> when finished.")
     if session["status_msg_id"] is None:
         status = await message.answer(text)
         session["status_msg_id"] = status.message_id
+        _track(session, status.message_id)
         session["last_status_edit"] = now
     elif now - session["last_status_edit"] >= 1.0:
         session["last_status_edit"] = now
@@ -336,52 +368,44 @@ async def handle_text(message: Message, bot: Bot):
     if not state.is_admin(uid):
         return
     session = sessions.setdefault(uid, _new_session())
+    session["chat_id"] = message.chat.id
+    _track(session, message.message_id)
     text = (message.text or "").strip()
     stage = session["stage"]
 
     if stage == "collecting":
-        if text.lower() in ("done", "flush done", "finish", "ses", "shesh"):
+        if text.lower() in ("done", "flush done", "finish"):
             await _finish_collecting(message, session)
         else:
-            await message.answer(
-                "Media pathao, sob sesh hole <b>done</b> likho. /cancel diye batil."
-            )
+            warn = await message.answer(
+                "Send media, and write <b>done</b> when finished. /cancel to cancel.")
+            _track(session, warn.message_id)
         return
     if stage == "thumbnail":
-        await message.answer("📸 <b>Thumbnail photo</b> pathao.")
+        warn = await message.answer("📸 Send a <b>thumbnail photo</b>.")
+        _track(session, warn.message_id)
         return
     if stage == "censor_review":
-        await message.answer("Button theke <b>Use Censored / Use Original / Another</b> select koro.")
+        warn = await message.answer(
+            "Choose <b>Use Censored / Use Original / Another</b> from the buttons.")
+        _track(session, warn.message_id)
         return
     if stage == "headline":
         if not text:
-            await message.answer("✏️ Headline text pathao.")
+            warn = await message.answer("✏️ Send the headline text.")
+            _track(session, warn.message_id)
             return
         session["headline"] = text
-        # Always ask, even for a single video/photo.
-        await _ask_watermark_selection(message, session)
-        return
-    if stage == "wm_select":
-        await message.answer("Button theke select koro watermark kothay lagbe.")
-        return
-    if stage == "wm_count":
-        media = [i for i in session["items"] if i["type"] in ("video", "photo")]
-        try:
-            count = int(text)
-        except ValueError:
-            await message.answer(f"Shudhu number likho (1-{len(media)}).")
-            return
-        if count < 1 or count > len(media):
-            await message.answer(f"1 theke {len(media)}-er moddhe number dao.")
-            return
-        selected = {session["items"].index(i) for i in media[:count]}
-        await _prepare_and_preview(message, bot, session, selected)
+        await _prepare_and_preview(message, bot, session)
         return
     if stage == "preview":
-        await message.answer("Preview dekhe <b>✅ Channel-e pathao</b> or <b>🚫 Batil</b> button chapao.")
+        warn = await message.answer(
+            "Check the preview and tap <b>✅ Send to channel</b> or <b>🚫 Cancel</b>.")
+        _track(session, warn.message_id)
         return
     if stage == "saving":
-        await message.answer("⏳ Save hocche, wait koro...")
+        warn = await message.answer("⏳ Saving, please wait...")
+        _track(session, warn.message_id)
 
 
 # ---------------------------------------------------------------------------
@@ -395,17 +419,18 @@ async def _handle_thumbnail(
     tmp_dir = make_temp_dir("tg_thumb_")
     status_msg, ticker = await _ticker(message, lambda s: (
         f"🖌 <b>Thumbnail censoring...</b> {_bar(min(90, s * 8))} {s}s\n"
-        "Download + censor model check hocche, wait koro."))
+        "Downloading and checking with the censor model, please wait."))
+    _track(session, status_msg.message_id)
     try:
         orig_path, censored_path = tmp_dir / "thumb.jpg", tmp_dir / "thumb_censored.jpg"
         await download_telegram_file(bot, file_id, orig_path)
         was_masked, labels = await asyncio.to_thread(
             censor_image_file, str(orig_path), str(censored_path)
         )
-        status = f"🖌 Censored ({', '.join(labels)})" if was_masked else "✅ Clean, censor lage nai"
+        status = f"🖌 Censored ({', '.join(labels)})" if was_masked else "✅ Clean, no censor needed"
         preview = await message.answer_photo(
             photo=FSInputFile(censored_path),
-            caption=f"<b>Thumbnail Preview</b>\n{esc(status)}\n\nEta use korbo?",
+            caption=f"<b>Thumbnail Preview</b>\n{esc(status)}\n\nUse this one?",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [
                     InlineKeyboardButton(text="✅ Use Censored", callback_data="custom_censor:use"),
@@ -426,7 +451,7 @@ async def _handle_thumbnail(
         session["thumb_use_official"] = False
         session["stage"] = "censor_review"
         session["cleanup_msg_ids"] = [preview.message_id]
-        session["preview_msg_id"] = preview.message_id
+        _track(session, preview.message_id)
     except Exception as e:
         ticker.cancel()
         logger.warning("Thumbnail censor failed after rechecks: %s", e)
@@ -434,14 +459,14 @@ async def _handle_thumbnail(
         session["stage"] = "censor_review"
         local_url = config.BOT_API_URL or "(not set — official API)"
         warning = await message.answer(
-            "⚠️ <b>Thumbnail download/censor fail</b> (3 bar recheck + official API try koreo hoy nai).\n\n"
+            "⚠️ <b>Thumbnail download/censor failed</b> (after 3 rechecks + official API).\n\n"
             f"Local API URL: <code>{esc(local_url)}</code>\n"
             f"Error: <code>{esc(str(e)[:200])}</code>\n\n"
-            "Local API server-er <code>/file/</code> download route kaj kortese na "
-            "(404 hole server-e file nai / replica alada / volume nai). "
-            "<code>BOT_API_IS_LOCAL=false</code> ache kina check koro.\n\n"
-            "🔁 <b>Recheck Censor</b> — abar try korbo\n"
-            "🖼 <b>Use Original</b> — censor chara, Telegram <b>official API</b> diye channel-e upload hobe",
+            "The local API server <code>/file/</code> download route is not working "
+            "(404 can mean the file is not on that server, a different replica, or no volume). "
+            "Check that <code>BOT_API_IS_LOCAL=false</code>.\n\n"
+            "🔁 <b>Recheck Censor</b> — try again\n"
+            "🖼 <b>Use Original</b> — no censor, uploaded via Telegram <b>official API</b>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [
                     InlineKeyboardButton(text="🔁 Recheck Censor", callback_data="custom_censor:retry"),
@@ -454,6 +479,8 @@ async def _handle_thumbnail(
             ]),
         )
         session["cleanup_msg_ids"] = [warning.message_id]
+        _track(session, warning.message_id)
+        await local_api.maybe_notify_failure(bot, e)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -468,20 +495,21 @@ async def cb_censor(callback: CallbackQuery, bot: Bot):
     action = callback.data.split(":", 1)[1]
     await delete_messages_safe(bot, callback.message.chat.id, session["cleanup_msg_ids"])
     if action == "retry":
-        await callback.answer("Recheck kortesi...")
+        await callback.answer("Rechecking...")
         await _handle_thumbnail(
             callback.message, bot, session,
             file_id=session["original_thumb_file_id"],
         )
         return
     if action == "another":
-        await callback.answer("Notun thumbnail pathao")
+        await callback.answer("Send a new thumbnail")
         session["stage"] = "thumbnail"
         session["thumb_file_id"] = None
         prompt = await callback.message.answer(
-            "📸 Notun <b>thumbnail photo</b> pathao.", reply_markup=_cancel_keyboard()
+            "📸 Send a new <b>thumbnail photo</b>.", reply_markup=_cancel_keyboard()
         )
         session["cleanup_msg_ids"] = [prompt.message_id]
+        _track(session, prompt.message_id)
         return
     if action == "original":
         session["thumb_file_id"] = session["original_thumb_file_id"]
@@ -492,10 +520,11 @@ async def cb_censor(callback: CallbackQuery, bot: Bot):
     await callback.answer("Thumbnail set!")
     session["stage"] = "headline"
     prompt = await callback.message.answer(
-        f"{_summary(session)}\n\n✏️ Ekhon <b>headline</b> text pathao.",
+        f"{_summary(session)}\n\n✏️ Now send the <b>headline</b> text.",
         reply_markup=_cancel_keyboard(),
     )
     session["cleanup_msg_ids"] = [prompt.message_id]
+    _track(session, prompt.message_id)
 
 
 @router.callback_query(F.data == "custom_cancel")
@@ -507,9 +536,16 @@ async def cb_cancel(callback: CallbackQuery, bot: Bot):
     await callback.answer("Cancelled.")
     session = sessions.pop(uid, None)
     if session:
-        await delete_messages_safe(bot, callback.message.chat.id, session["cleanup_msg_ids"])
+        cleanup_session_files(session)
+        ids = list(session.get("flow_msg_ids") or [])
+        ids += list(session.get("cleanup_msg_ids") or [])
+        for key in ("status_msg_id", "progress_msg_id"):
+            if session.get(key):
+                ids.append(session[key])
+        await delete_messages_safe(bot, callback.message.chat.id, ids)
     sessions[uid] = _new_session()
-    await callback.message.answer("Batil holo. Notun album-er jonno media pathao, or /mm.")
+    await callback.message.answer(
+        "🚫 Cancelled. Send media for a new album, or /mm.")
 
 
 # ---------------------------------------------------------------------------
@@ -561,171 +597,73 @@ async def _send_chunk(bot: Bot, chunk: list[dict[str, Any]], caption: str):
     return list(sent_list), group_id
 
 
-async def _ask_watermark_selection(message: Message, session: dict[str, Any]) -> None:
-    session["stage"] = "wm_select"
-    videos = sum(1 for i in session["items"] if i["type"] == "video")
-    photos = sum(1 for i in session["items"] if i["type"] == "photo")
-    rows = []
-    if videos:
-        rows.append([InlineKeyboardButton(
-            text=f"🎬 Sob video-te ({videos}ta)", callback_data="wm_select:video")])
-    if photos:
-        rows.append([InlineKeyboardButton(
-            text=f"🖼 Sob photo-te ({photos}ta)", callback_data="wm_select:photo")])
-    if videos and photos:
-        rows.append([InlineKeyboardButton(
-            text=f"🎬🖼 Video + photo ({videos + photos}ta)",
-            callback_data="wm_select:both")])
-    rows.append([InlineKeyboardButton(
-        text="🔢 Prothom koytate (number dibo)", callback_data="wm_select:first_n")])
-    rows.append([InlineKeyboardButton(
-        text="❌ Kono tai na", callback_data="wm_select:none")])
-    warn = "" if watermark_enabled() else (
-        "\n⚠️ <b>watermark.json-e text1/text2 ekhono placeholder</b> — "
-        "text na bosale watermark lagbe na, preview asbe.")
-    prompt = await message.answer(
-        f"{_summary(session)}\n\n💧 <b>Watermark kothay lagbe?</b> Select koro:{warn}",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-    session["cleanup_msg_ids"] = [prompt.message_id]
+async def _send_preview(bot: Bot, chat_id: int, session: dict[str, Any]):
+    """Send the preview + approve/cancel buttons; sets stage=preview.
 
-
-@router.callback_query(F.data.startswith("wm_select:"))
-async def cb_wm_select(callback: CallbackQuery, bot: Bot):
-    uid = callback.from_user.id
-    session = sessions.get(uid)
-    if not state.is_admin(uid) or not session or session.get("stage") != "wm_select":
-        await callback.answer("No pending selection.")
-        return
-    choice = callback.data.split(":", 1)[1]
-    await delete_messages_safe(bot, callback.message.chat.id,
-                               session["cleanup_msg_ids"])
-    if choice == "first_n":
-        media = [i for i in session["items"] if i["type"] in ("video", "photo")]
-        session["stage"] = "wm_count"
-        await callback.answer("Number likho")
-        prompt = await callback.message.answer(
-            f"🔢 Prothom koyta media-te watermark lagbe? "
-            f"Number likho (1-{len(media)}):")
-        session["cleanup_msg_ids"] = [prompt.message_id]
-        return
-    await callback.answer("Select holo!")
-    if choice == "video":
-        selected = {n for n, i in enumerate(session["items"]) if i["type"] == "video"}
-    elif choice == "photo":
-        selected = {n for n, i in enumerate(session["items"]) if i["type"] == "photo"}
-    elif choice == "both":
-        selected = {n for n, i in enumerate(session["items"])
-                    if i["type"] in ("video", "photo")}
+    Called again after a failed upload: the first preview message is
+    deleted when approve is tapped, so retry needs a fresh one.
+    """
+    headline = session["headline"]
+    preview_item = next(
+        (i for i in session["items"] if i["type"] in ("video", "photo")),
+        session["items"][0])
+    caption = (
+        f"👀 <b>Preview</b> — {esc(headline)}\n"
+        f"{_summary(session)}\n\n"
+        "If it looks right, send it to the channel:")
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Send to channel",
+                             callback_data="custom_preview:approve"),
+        InlineKeyboardButton(text="🚫 Cancel",
+                             callback_data="custom_preview:cancel"),
+    ]])
+    ref = _media_ref(preview_item)
+    if preview_item["type"] == "video":
+        preview = await bot.send_video(
+            chat_id=chat_id, video=ref, caption=caption,
+            supports_streaming=True, reply_markup=keyboard)
+    elif preview_item["type"] == "photo":
+        preview = await bot.send_photo(
+            chat_id=chat_id, photo=ref, caption=caption,
+            reply_markup=keyboard)
     else:
-        selected = set()
-    await _prepare_and_preview(callback.message, bot, session, selected)
+        preview = await bot.send_message(
+            chat_id=chat_id, text=caption, reply_markup=keyboard)
+    session["stage"] = "preview"
+    session["cleanup_msg_ids"] = [preview.message_id]
+    session["preview_msg_id"] = preview.message_id
+    _track(session, preview.message_id)
+    return preview
 
 
 async def _prepare_and_preview(message: Message, bot: Bot,
-                               session: dict[str, Any],
-                               selected: set[int]) -> None:
-    """Render watermark on selected items, then send preview + approve."""
+                               session: dict[str, Any]) -> None:
+    """Send the preview; channel upload only after approve."""
     if session["stage"] == "saving":
         return
     session["stage"] = "saving"
     session["chat_id"] = message.chat.id
     headline = session["headline"]
     progress = await message.answer(
-        f"⏳ <b>{esc(headline)}</b>\nPrepare hocche...")
+        f"⏳ <b>{esc(headline)}</b>\nPreparing preview...")
     session["progress_msg_id"] = progress.message_id
+    _track(session, progress.message_id)
     try:
-        if selected and not watermark_enabled():
-            await progress.edit_text(
-                f"⚠️ <b>{esc(headline)}</b>\n"
-                "watermark.json-e text1/text2 placeholder, tai watermark "
-                "laglo na. Text bosiye redeploy koro.")
-            await asyncio.sleep(2)
-            selected = set()
-        todo = [(n, session["items"][n]) for n in sorted(selected)
-                if not session["items"][n].get("watermarked")]
-        if todo:
-            wm_dir = make_temp_dir("tg_wm_")
-            session["temp_dirs"].append(str(wm_dir))
-            for vi, (n, item) in enumerate(todo, 1):
-                ext = ".mp4" if item["type"] == "video" else ".jpg"
-                src = Path(item["local_path"]) if item.get("local_path") \
-                    else wm_dir / f"src_{n}{ext}"
-                if not item.get("local_path"):
-                    await progress.edit_text(
-                        f"📥 <b>{esc(headline)}</b>\n"
-                        f"{item['type']} {vi}/{len(todo)} download hocche watermark-er jonno...")
-                    await download_telegram_file(bot, item["file_id"], src)
-                out = wm_dir / f"wm_{n}{ext}"
-                if item["type"] == "video":
-                    last = [0.0]
-                    async def _wm_progress(pct: int, vi=vi):
-                        now = time.monotonic()
-                        if pct < 100 and now - last[0] < 2.0:
-                            return
-                        last[0] = now
-                        try:
-                            await progress.edit_text(
-                                f"🎬 <b>{esc(headline)}</b>\n"
-                                f"Watermark rendering video {vi}/{len(todo)}... "
-                                f"{_bar(pct)} {pct}%")
-                        except TelegramAPIError:
-                            pass
-                    await render_watermark(src, out, progress_cb=_wm_progress)
-                else:
-                    await progress.edit_text(
-                        f"🖼 <b>{esc(headline)}</b>\n"
-                        f"Watermark photo {vi}/{len(todo)}...")
-                    await asyncio.to_thread(render_photo_watermark, src, out)
-                item["local_path"] = str(out)
-                item["watermarked"] = True
-
-        # Preview: first selected item, else first media item.
-        preview_item = None
-        for n in sorted(selected):
-            preview_item = session["items"][n]
-            break
-        if preview_item is None:
-            preview_item = next(
-                (i for i in session["items"]
-                 if i["type"] in ("video", "photo")), session["items"][0])
-        caption = (
-            f"👀 <b>Preview</b> — {esc(headline)}\n"
-            f"{_summary(session)}\n"
-            f"💧 Watermark: {len(selected)} item-e\n\n"
-            "Thik thakle channel-e pathao:")
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="✅ Channel-e pathao",
-                                 callback_data="custom_preview:approve"),
-            InlineKeyboardButton(text="🚫 Batil",
-                                 callback_data="custom_preview:cancel"),
-        ]])
-        ref = _media_ref(preview_item)
-        if preview_item["type"] == "video":
-            preview = await bot.send_video(
-                chat_id=message.chat.id, video=ref, caption=caption,
-                supports_streaming=True, reply_markup=keyboard)
-        elif preview_item["type"] == "photo":
-            preview = await bot.send_photo(
-                chat_id=message.chat.id, photo=ref, caption=caption,
-                reply_markup=keyboard)
-        else:
-            preview = await bot.send_message(
-                chat_id=message.chat.id, text=caption, reply_markup=keyboard)
-        session["stage"] = "preview"
-        session["cleanup_msg_ids"] = [preview.message_id]
+        await _send_preview(bot, message.chat.id, session)
         try:
             await progress.edit_text(
-                f"👀 <b>{esc(headline)}</b>\nPreview pathano holo — "
-                "approve korle channel-e jabe.")
+                f"👀 <b>{esc(headline)}</b>\n"
+                "Preview sent — approve it to send to the channel.")
         except TelegramAPIError:
             pass
     except Exception as e:
-        logger.exception("Custom prepare/preview failed")
+        logger.exception("Custom preview failed")
         session["stage"] = "headline"
+        await local_api.maybe_notify_failure(bot, e)
         try:
             await progress.edit_text(
-                f"❌ <b>Prepare failed:</b> <code>{esc(str(e)[:300])}</code>\n"
-                "Headline abar pathale retry hobe, or /cancel.")
+                f"❌ <b>Preview failed:</b> <code>{esc(str(e)[:300])}</code>\n"
+                "Send the headline again to retry, or /cancel.")
         except TelegramAPIError:
             pass
 
@@ -739,18 +677,20 @@ async def cb_custom_preview(callback: CallbackQuery, bot: Bot):
         return
     action = callback.data.split(":", 1)[1]
     if action == "cancel":
-        await callback.answer("Batil holo.")
-        await delete_messages_safe(bot, callback.message.chat.id,
-                                   [callback.message.message_id])
-        for d in session.get("temp_dirs", []):
-            shutil.rmtree(d, ignore_errors=True)
+        await callback.answer("Cancelled.")
+        cleanup_session_files(session)
+        ids = list(session.get("flow_msg_ids") or [])
+        ids += list(session.get("cleanup_msg_ids") or [])
+        for key in ("status_msg_id", "progress_msg_id", "preview_msg_id"):
+            if session.get(key):
+                ids.append(session[key])
         sessions[uid] = _new_session()
+        await delete_messages_safe(bot, callback.message.chat.id, ids)
         await callback.message.answer(
-            "🚫 Batil — channel-e kichu jay nai, DB-teo save hoy nai.\n"
-            "Notun album-er jonno media pathao, or /mm.")
+            "🚫 Cancelled — nothing was sent to the channel and "
+            "nothing was saved.\nSend media for a new album, or /mm.")
         return
-    await callback.answer("Channel-e pathacchi...")
-    # Preview/confirmation message chat theke delete kore dao.
+    await callback.answer("Sending to channel...")
     await delete_messages_safe(bot, callback.message.chat.id,
                                [callback.message.message_id])
     await _upload_album(bot, session, uid)
@@ -770,8 +710,10 @@ async def _upload_album(bot: Bot, session: dict[str, Any], uid: int) -> None:
         except TelegramAPIError:
             pass
 
-    await edit_progress(f"📤 <b>{esc(headline)}</b>\nAlbum upload + DB save hocche...")
+    await edit_progress(f"📤 <b>{esc(headline)}</b>\nUploading album + saving to DB...")
     uploaded_ids: list[int] = []
+    saved = False
+    seq_id = unique_id = None
     try:
         if not config.DB_CHANNEL_ID:
             raise RuntimeError("No DB_CHANNEL_ID configured")
@@ -843,30 +785,55 @@ async def _upload_album(bot: Bot, session: dict[str, Any], uid: int) -> None:
             created_at=datetime.now(timezone.utc),
         )
         await db.save_video_record(record)
+        saved = True
         uploaded_ids = []  # saved: keep channel posts
 
-        for d in session.get("temp_dirs", []):
-            shutil.rmtree(d, ignore_errors=True)
+        cleanup_session_files(session)
+        flow_ids = list(session.get("flow_msg_ids") or [])
+        flow_ids += list(session.get("cleanup_msg_ids") or [])
+        for key in ("status_msg_id", "progress_msg_id", "preview_msg_id"):
+            if session.get(key):
+                flow_ids.append(session[key])
         sessions[uid] = _new_session()
-        # Notun confirmation message (edit na, jate chokhe pore).
+        # Clean the chat: only the final confirmation stays.
+        await delete_messages_safe(bot, chat_id, flow_ids)
         await bot.send_message(
             chat_id=chat_id,
             text=(
-                f"✅ <b>Channel-e send hoyeche!</b>\n"
+                f"✅ <b>Sent to channel!</b>\n"
                 f"<b>{esc(headline)}</b>\n"
                 f"Saved #{seq_id} (<code>{unique_id}</code>) — "
-                f"{len(message_ids)} item, {len(chunks)} album."))
-        await edit_progress(
-            f"✅ <b>Saved #{seq_id}</b> (<code>{unique_id}</code>)\n"
-            f"<b>{esc(headline)}</b>\n"
-            f"🖼️ {len(message_ids)} item, {len(chunks)} album\n"
-            f"Msg IDs: <code>{','.join(str(i) for i in message_ids)}</code>\n\n"
-            "Notun album-er jonno media pathao, or /mm.")
+                f"{len(message_ids)} item(s), {len(chunks)} album(s)."))
     except Exception as e:
         logger.exception("Custom album save failed")
+        await local_api.maybe_notify_failure(bot, e)
         if uploaded_ids:  # no orphan channel posts
             await delete_messages_safe(bot, config.DB_CHANNEL_ID, uploaded_ids)
-        session["stage"] = "preview"
-        await edit_progress(
-            f"❌ <b>Save failed:</b> <code>{esc(str(e)[:300])}</code>\n"
-            "Preview button-e abar ✅ chaple retry hobe, or 🚫 batil.")
+        if saved:
+            # Channel post + DB record are already in; only the
+            # confirmation failed. Do NOT offer a retry (duplicate).
+            cleanup_session_files(session)
+            flow_ids = [i for i in (session.get("flow_msg_ids") or [])
+                        if i != progress_id]
+            sessions[uid] = _new_session()
+            await delete_messages_safe(bot, chat_id, flow_ids)
+            await edit_progress(
+                f"✅ <b>Saved #{seq_id}</b> (<code>{unique_id}</code>) — "
+                f"{esc(headline)}\n"
+                "The confirmation message could not be sent, but "
+                "the channel send + DB save already finished. Do not send again.")
+            return
+        # The preview message was deleted on approve, so its buttons
+        # are gone: send a fresh preview for the retry.
+        try:
+            await _send_preview(bot, chat_id, session)
+            await edit_progress(
+                f"❌ <b>Save failed:</b> <code>{esc(str(e)[:300])}</code>\n"
+                "A fresh preview was sent — tap ✅ again to retry, "
+                "or 🚫 cancel.")
+        except Exception:
+            logger.exception("Custom preview resend failed")
+            session["stage"] = "headline"
+            await edit_progress(
+                f"❌ <b>Save failed:</b> <code>{esc(str(e)[:300])}</code>\n"
+                "Send the headline again to retry, or /cancel.")

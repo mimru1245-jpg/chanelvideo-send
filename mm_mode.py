@@ -32,8 +32,7 @@ import config
 import db
 import state
 from censor import censor_image_file
-from watermark import is_enabled as watermark_enabled
-from watermark import render_watermark
+import local_api
 from utils import (
     candidate_ids,
     delete_messages_safe,
@@ -59,6 +58,10 @@ queued_slugs: set[str] = set()
 queue_stats: dict[str, int] = {"done": 0, "failed": 0, "total": 0}
 # Preview approvals waiting in process_job: token -> (event, result)
 pending_previews: dict[str, tuple[asyncio.Event, dict[str, Any]]] = {}
+
+
+class PreviewCancelled(Exception):
+    """Admin cancelled at preview (or it timed out)."""
 
 
 def clear_workflow(user_id: int) -> None:
@@ -92,8 +95,8 @@ async def activate(message: Message, user_id: int | None = None) -> None:
     await message.answer(
         "🌐 <b>MM environment ON</b>\n"
         "/page &lt;number&gt; — page preview\n"
-        "/resume — last slug theke continue\n"
-        "/slug &lt;slug_id&gt; — direct fetch (or slug text pathao)\n"
+        "/resume — continue from the last slug\n"
+        "/slug &lt;slug_id&gt; — direct fetch (or send the slug as text)\n"
         "/queue — background queue\n"
         "/refresh — page cache clear\n"
         "/custom — custom album environment\n\n"
@@ -108,7 +111,7 @@ def _guard(message: Message) -> bool:
 
 async def _need_mm(message: Message) -> None:
     if state.is_admin(message.from_user.id):
-        await message.answer("Age <b>/mm</b> command diye MM environment ON koro.")
+        await message.answer("Turn on the MM environment first with <b>/mm</b>.")
 
 
 # ---------------------------------------------------------------------------
@@ -399,7 +402,7 @@ async def cmd_slug(message: Message, command: CommandObject):
 async def cb_nav(callback: CallbackQuery):
     uid = callback.from_user.id
     if not state.is_admin(uid) or state.get_mode(uid) != "mm":
-        await callback.answer("Age /mm diye MM environment ON koro.", show_alert=True)
+        await callback.answer("Turn on the MM environment first with /mm.", show_alert=True)
         return
     if uid in busy_users:
         await callback.answer("Please wait...")
@@ -427,7 +430,7 @@ async def cb_nav(callback: CallbackQuery):
 async def cb_approve(callback: CallbackQuery):
     uid = callback.from_user.id
     if not state.is_admin(uid) or state.get_mode(uid) != "mm":
-        await callback.answer("Age /mm diye MM environment ON koro.", show_alert=True)
+        await callback.answer("Turn on the MM environment first with /mm.", show_alert=True)
         return
     if uid in busy_users:
         await callback.answer("Already processing, please wait...")
@@ -438,14 +441,15 @@ async def cb_approve(callback: CallbackQuery):
         await callback.answer("Already in upload queue!", show_alert=True)
         return
     if vid and await db.is_slug_saved(vid):
-        await callback.answer("Already in videosdb — duplicate block kora holo.", show_alert=True)
+        await callback.answer("Already in videosdb — duplicate blocked.", show_alert=True)
         return
 
     busy_users.add(uid)
     try:
         await callback.answer("Censoring thumbnail...")
         censor_status = await callback.message.answer(
-            "🖌 <b>Thumbnail censoring...</b> ▓▓░░░ wait koro.")
+            "🖌 <b>Thumbnail censoring...</b> ▓▓░░░ please wait.")
+        censor_status_id = censor_status.message_id
         item = item_cache.get(vid) if vid else None
         if not item:
             await callback.message.answer("Item expired. Use /resume or /page.")
@@ -477,7 +481,7 @@ async def cb_approve(callback: CallbackQuery):
             try:
                 await censor_status.edit_text(
                     "✅ <b>Censor done</b>" if censored_msg
-                    else "⚠️ Auto-censor hoy nai — manual thumbnail lagbe.")
+                    else "⚠️ Auto-censor failed — a manual thumbnail is needed.")
             except Exception:
                 pass
 
@@ -489,17 +493,18 @@ async def cb_approve(callback: CallbackQuery):
         if censored_msg:
             user_workflow[uid] = {
                 **base, "stage": "awaiting_censor_confirm",
-                "cleanup_msg_ids": [censored_msg.message_id],
+                "cleanup_msg_ids": [censored_msg.message_id, censor_status_id],
                 "custom_thumb_file_id": censored_msg.photo[-1].file_id,
             }
             return
         prompt = await callback.message.answer(
-            "📸 <b>Custom thumbnail photo pathao (required).</b>",
+            "📸 <b>Send a custom thumbnail photo (required).</b>",
             reply_markup=cancel_keyboard(),
         )
         user_workflow[uid] = {
             **base, "stage": "awaiting_custom_thumb",
-            "cleanup_msg_ids": [prompt.message_id], "custom_thumb_file_id": None,
+            "cleanup_msg_ids": [prompt.message_id, censor_status_id],
+            "custom_thumb_file_id": None,
         }
     finally:
         busy_users.discard(uid)
@@ -510,7 +515,7 @@ async def _ask_title(callback_or_message, bot: Bot, wf: dict) -> None:
     prompt = await bot.send_message(
         chat_id=wf["chat_id"],
         text=(
-            "✏️ <b>Custom title text pathao (required).</b>\n"
+            "✏️ <b>Send the custom title text (required).</b>\n"
             f"<i>Original: {esc(wf['item'].get('title', 'Untitled'))}</i>"
         ),
         reply_markup=cancel_keyboard(),
@@ -537,7 +542,7 @@ async def cb_censor_reject(callback: CallbackQuery, bot: Bot):
     if not state.is_admin(uid) or not wf or wf.get("stage") != "awaiting_censor_confirm":
         await callback.answer("No pending thumbnail.")
         return
-    await callback.answer("Original thumbnail pathacchi...")
+    await callback.answer("Sending the original thumbnail...")
     await delete_messages_safe(bot, wf["chat_id"], wf["cleanup_msg_ids"])
     # Send the ORIGINAL thumbnail to the admin (document = full quality)
     # so they can edit it and send it back as the custom thumbnail.
@@ -548,32 +553,34 @@ async def cb_censor_reject(callback: CallbackQuery, bot: Bot):
         try:
             orig_path = tmp_dir / "original_thumbnail.jpg"
             await download_file(thumb_url, orig_path, timeout=30.0)
-            await callback.message.answer_document(
+            sent_doc = await callback.message.answer_document(
                 document=FSInputFile(orig_path),
-                caption="📥 <b>Original thumbnail</b> — edit kore abar photo hishebe pathao.",
+                caption="📥 <b>Original thumbnail</b> — edit it and send it back as a photo.",
             )
             sent_original = True
+            wf["cleanup_msg_ids"] = wf.get("cleanup_msg_ids", []) + [sent_doc.message_id]
         except Exception as e:
             logger.warning("Send Original failed: %s", e)
             try:
-                await callback.message.answer_photo(
+                sent_photo = await callback.message.answer_photo(
                     photo=thumb_url,
-                    caption="📥 <b>Original thumbnail</b> — edit kore abar photo hishebe pathao.",
+                    caption="📥 <b>Original thumbnail</b> — edit it and send it back as a photo.",
                 )
                 sent_original = True
+                wf["cleanup_msg_ids"] = wf.get("cleanup_msg_ids", []) + [sent_photo.message_id]
             except Exception as e2:
                 logger.warning("Send Original photo fallback failed: %s", e2)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
     prompt = await callback.message.answer(
-        ("✏️ Original upore pathano holo. Edit kore <b>edited photo</b> pathao (required)."
+        ("✏️ The original was sent above. Edit it and send the <b>edited photo</b> (required)."
          if sent_original else
-         "⚠️ Original thumbnail pathano gelo na. Nijer custom thumbnail photo pathao (required)."),
+         "⚠️ The original thumbnail could not be sent. Send your own custom thumbnail photo (required)."),
         reply_markup=cancel_keyboard(),
     )
     wf["stage"] = "awaiting_custom_thumb"
     wf["custom_thumb_file_id"] = None
-    wf["cleanup_msg_ids"] = [prompt.message_id]
+    wf["cleanup_msg_ids"] = wf.get("cleanup_msg_ids", []) + [prompt.message_id]
 
 
 @router.callback_query(F.data == "api_cancel")
@@ -585,7 +592,11 @@ async def cb_cancel(callback: CallbackQuery, bot: Bot):
     await callback.answer("Cancelled.")
     wf = user_workflow.pop(uid, None)
     if wf:
-        await delete_messages_safe(bot, wf["chat_id"], wf["cleanup_msg_ids"])
+        ids = list(wf.get("cleanup_msg_ids") or [])
+        if wf.get("preview_msg_id"):
+            ids.append(wf["preview_msg_id"])
+        await delete_messages_safe(bot, wf["chat_id"], ids)
+    await callback.message.answer("🚫 Cancelled.")
 
 
 async def _enqueue_job(message_or_chat_id, bot: Bot, wf: dict, uid: int) -> None:
@@ -613,20 +624,7 @@ async def _enqueue_job(message_or_chat_id, bot: Bot, wf: dict, uid: int) -> None
             return
     await bot.send_message(
         chat_id=wf["chat_id"],
-        text="Queued! /page, /resume, or arekta slug pathao.")
-
-
-@router.callback_query(F.data.startswith("mm_wm:"))
-async def cb_mm_wm(callback: CallbackQuery, bot: Bot):
-    uid = callback.from_user.id
-    wf = user_workflow.get(uid)
-    if not state.is_admin(uid) or not wf or wf.get("stage") != "awaiting_wm_choice":
-        await callback.answer("No pending video.")
-        return
-    wf["watermark"] = callback.data.split(":", 1)[1] == "yes"
-    await callback.answer(
-        "Watermark hobe!" if wf["watermark"] else "Watermark chara jabe.")
-    await _enqueue_job(callback.message, bot, wf, uid)
+        text="Queued! Send /page, /resume, or another slug.")
 
 
 # ---------------------------------------------------------------------------
@@ -661,26 +659,13 @@ async def handle_text(message: Message, bot: Bot):
             wf["cleanup_msg_ids"] += [message.message_id, warn.message_id]
             return
         if stage == "awaiting_custom_thumb":
-            warn = await message.answer("📸 Age <b>photo</b> pathao (custom thumbnail).")
-            wf["cleanup_msg_ids"] += [message.message_id, warn.message_id]
-            return
-        if stage == "awaiting_wm_choice":
-            warn = await message.answer("💧 Watermark button theke select koro.")
+            warn = await message.answer("📸 Send a <b>photo</b> first (custom thumbnail).")
             wf["cleanup_msg_ids"] += [message.message_id, warn.message_id]
             return
         if stage == "awaiting_custom_title":
             wf["title_custom"] = text
-            wf["stage"] = "awaiting_wm_choice"
-            prompt = await message.answer(
-                "💧 <b>Ei video-te watermark lagbe?</b>",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(text="💧 Ha, watermark dao",
-                                         callback_data="mm_wm:yes"),
-                    InlineKeyboardButton(text="❌ Na, watermark chara",
-                                         callback_data="mm_wm:no"),
-                ]]),
-            )
-            wf["cleanup_msg_ids"] += [message.message_id, prompt.message_id]
+            wf["cleanup_msg_ids"] = wf.get("cleanup_msg_ids", []) + [message.message_id]
+            await _enqueue_job(message, bot, wf, uid)
             return
     await handle_direct_slug(message, text)
 
@@ -699,7 +684,7 @@ async def cb_mm_preview(callback: CallbackQuery, bot: Bot):
     result["approved"] = action == "approve"
     event.set()
     await callback.answer(
-        "Channel-e pathacchi..." if result["approved"] else "Batil holo.")
+        "Sending to channel..." if result["approved"] else "Cancelled.")
 
 
 # ---------------------------------------------------------------------------
@@ -766,23 +751,19 @@ async def process_job(bot: Bot, wf: dict[str, Any]) -> None:
             pct = 15 + int(50 * done / total) if total else 35
             await progress(pct, f"Downloading {done / 1048576:.1f}/{total / 1048576:.1f} MB")
 
+        preview_notes: list[str] = []
         try:
             video_path, _ = await download_and_trim(
                 detail["mp4"], tmp_dir, config.TRIM_LAST_SECONDS,
                 dl_progress=dl_progress,
                 stage_cb=lambda pct, txt: progress(pct, txt, force=True),
             )
-            if wf.get("watermark", True) and watermark_enabled():
-                wm_path = tmp_dir / "watermarked.mp4"
-                await render_watermark(
-                    Path(video_path), wm_path,
-                    progress_cb=lambda pct: progress(
-                        65 + int(pct * 0.15),
-                        f"Watermark rendering... {pct}%"))
-                video_path = wm_path
             video_input: FSInputFile | str = FSInputFile(video_path)
         except Exception as e:
             logger.warning("Download failed (%s); falling back to URL.", e)
+            preview_notes.append(
+                "⚠️ Download failed — the original URL will be sent, "
+                "without trimming.")
             video_input = detail["mp4"]
 
         # Preview to admin; channel upload only after approve.
@@ -791,20 +772,22 @@ async def process_job(bot: Bot, wf: dict[str, Any]) -> None:
         result: dict[str, Any] = {"approved": False}
         pending_previews[tok] = (event, result)
         try:
-            await progress(84, "Preview pathano holo — approve koro...", force=True)
+            await progress(84, "Preview sent — please approve...", force=True)
             preview_msg = await bot.send_video(
                 chat_id=chat_id, video=video_input,
                 caption=(
                     f"👀 <b>Preview</b> — {esc(title_custom)}\n"
-                    f"Duration: {esc(duration)}\n\n"
-                    "Thik thakle channel-e pathao:"),
+                    f"Duration: {esc(duration)}"
+                    + ("\n" + "\n".join(preview_notes)
+                       if preview_notes else "")
+                    + "\n\nIf it looks right, send it to the channel:"),
                 supports_streaming=True,
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(
-                        text="✅ Channel-e pathao",
+                        text="✅ Send to channel",
                         callback_data=f"mm_preview:approve:{tok}"),
                     InlineKeyboardButton(
-                        text="🚫 Batil",
+                        text="🚫 Cancel",
                         callback_data=f"mm_preview:cancel:{tok}"),
                 ]]),
             )
@@ -812,11 +795,11 @@ async def process_job(bot: Bot, wf: dict[str, Any]) -> None:
                 await asyncio.wait_for(event.wait(), timeout=3600)
             except asyncio.TimeoutError:
                 await delete_messages_safe(bot, chat_id, [preview_msg.message_id])
-                raise RuntimeError("Preview approve hoy nai (1 hour) — batil.")
-            # Preview/confirmation message chat theke delete kore dao.
+                raise PreviewCancelled("Preview was not approved within 1 hour — cancelled.")
+            # Delete the preview message from the chat.
             await delete_messages_safe(bot, chat_id, [preview_msg.message_id])
             if not result["approved"]:
-                raise RuntimeError("Preview theke batil kora hoyeche — channel-e jay nai.")
+                raise PreviewCancelled("Cancelled at preview — nothing was sent to the channel.")
         finally:
             pending_previews.pop(tok, None)
 
@@ -888,23 +871,17 @@ async def process_job(bot: Bot, wf: dict[str, Any]) -> None:
         })
         uploaded_ids = []  # saved: keep channel posts
         queue_stats["done"] += 1
+        queued_slugs.discard(home_id)
+        # Clean the chat: only the final confirmation stays.
+        await delete_messages_safe(
+            bot, chat_id,
+            list(wf.get("cleanup_msg_ids") or []) + [status_msg_id])
         await bot.send_message(
             chat_id=chat_id,
             text=(
-                f"✅ <b>Channel-e send hoyeche!</b>\n"
+                f"✅ <b>Sent to channel!</b>\n"
                 f"<b>{esc(title_custom)}</b>\n"
                 f"Saved #{seq_id} (<code>{unique_id}</code>)"))
-        queued_slugs.discard(home_id)
-        try:
-            await bot.edit_message_text(
-                chat_id=chat_id, message_id=status_msg_id,
-                text=(
-                    f"✅ <b>Saved #{seq_id}</b> (<code>{unique_id}</code>) — {esc(title_custom)}\n"
-                    f"<code>[{make_bar(100)}] 100%</code> — Done!\n{queue_header()}"
-                ),
-            )
-        except TelegramAPIError:
-            pass
     except Exception:
         if uploaded_ids:  # no orphan channel posts on failure
             await delete_messages_safe(bot, config.DB_CHANNEL_ID, uploaded_ids)
@@ -920,6 +897,17 @@ async def queue_worker(bot: Bot) -> None:
         home_id = wf.get("home_id", "unknown")
         try:
             await process_job(bot, wf)
+        except PreviewCancelled as e:
+            queued_slugs.discard(home_id)
+            await delete_messages_safe(
+                bot, wf["chat_id"],
+                list(wf.get("cleanup_msg_ids") or []) + [wf["status_msg_id"]])
+            try:
+                await bot.send_message(
+                    wf["chat_id"],
+                    f"🚫 <b>Cancelled.</b> {esc(e)}")
+            except TelegramAPIError:
+                pass
         except TelegramForbiddenError:
             queue_stats["failed"] += 1
             queued_slugs.discard(home_id)
@@ -932,6 +920,7 @@ async def queue_worker(bot: Bot) -> None:
                 pass
         except Exception as e:
             logger.exception("Queue job failed for %s", home_id)
+            await local_api.maybe_notify_failure(bot, e)
             queue_stats["failed"] += 1
             queued_slugs.discard(home_id)
             try:

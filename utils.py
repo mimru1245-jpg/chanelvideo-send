@@ -24,6 +24,19 @@ def make_bar(percent: int, width: int = 10) -> str:
     return "█" * filled + "░" * (width - filled)
 
 
+async def probe_duration(path: Path) -> float:
+    """Media duration in seconds via ffprobe (0 if unknown)."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "csv=p=0", str(path),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await proc.communicate()
+        return float(out.decode().strip() or 0)
+    except Exception:
+        return 0.0
+
+
 def make_temp_dir(prefix: str) -> Path:
     config.TEMP_BASE_DIR.mkdir(parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix=prefix, dir=config.TEMP_BASE_DIR))
@@ -112,11 +125,21 @@ async def download_telegram_file(bot, file_id: str, destination: Path) -> str:
         await official.session.close()
     if official_error is None:
         _local_download_broken = True
+        try:
+            import local_api
+            await local_api.notify_failure(bot, error)
+        except Exception:
+            pass
         logger.warning(
             "Local API /file/ download is broken (%s); using Telegram "
             "official API for downloads from now on.", error,
         )
         return "official"
+    try:
+        import local_api
+        await local_api.maybe_notify_failure(bot, official_error)
+    except Exception:
+        pass
     raise official_error
 
 
